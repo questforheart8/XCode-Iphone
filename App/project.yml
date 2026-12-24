@@ -14,7 +14,7 @@ targets:
         link: false
         codeSign: false
     settings:
-      PRODUCT_BUNDLE_IDENTIFIER: com.xphone.app
+      PRODUCT_BUNDLE_IDENTIFIER: com.xphone.HelloXphone
       GENERATE_INFOPLIST_FILE: YES
       INFOPLIST_KEY_UILaunchScreen_Generation: YES
       MARKETING_VERSION: "0.1"
