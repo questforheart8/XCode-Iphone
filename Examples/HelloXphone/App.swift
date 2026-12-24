@@ -8,7 +8,7 @@ func ns(_ s: String) -> NSString? { s.withCString { NSString(utf8String: $0) } }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 1, green: 1, blue: 1, alpha: 1)
+        view.backgroundColor = UIColor.systemBackground
         label.text = ns(counter.summary)
         label.textAlignment = 1
         label.font = UIFont.systemFont(ofSize: 28)

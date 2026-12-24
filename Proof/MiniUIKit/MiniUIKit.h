@@ -17,6 +17,7 @@ __attribute__((objc_root_class)) @interface NSObject
 @end
 @interface UIColor : NSObject
 + (UIColor *)colorWithRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a;
+@property(class, nonatomic, readonly) UIColor *systemBackgroundColor;
 @end
 @interface UIFont : NSObject
 + (UIFont *)systemFontOfSize:(CGFloat)s;
