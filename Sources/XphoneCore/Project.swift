@@ -77,7 +77,7 @@ public struct Project: Equatable, Sendable {
     /// Files that need Apple tools that don't run on iPhone, and have no replacement yet.
     private static let needsAppleTool = [
         "storyboard": "storyboards", "xib": "xib files", "xcmappingmodel": "Core Data mapping models", "metal": "Metal shaders",
-        "intentdefinition": "intent definitions", "mlmodel": "Core ML models", "s": "assembly files",
+        "intentdefinition": "intent definitions", "mlmodel": "Core ML models", "mlpackage": "Core ML models", "s": "assembly files", "icon": "Icon Composer icons",
     ]
     private static let notResources: Set<String> = [
         "h", "hpp", "md", "entitlements", "modulemap", "xcconfig", "resolved", "yml", "pch", "xctestplan", "docc",
@@ -258,7 +258,7 @@ public struct Project: Equatable, Sendable {
             at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
         ).sorted(by: { $0.path < $1.path }) where !excluded.contains(entry.standardizedFileURL.path) {
             let path = relative.isEmpty ? entry.lastPathComponent : relative + "/" + entry.lastPathComponent
-            let isPlainFolder = try Self.isDirectory(entry) && !["xcassets", "xcdatamodeld", "bundle"].contains(entry.pathExtension)
+            let isPlainFolder = try Self.isDirectory(entry) && !["xcassets", "xcdatamodeld", "bundle", "icon", "mlpackage"].contains(entry.pathExtension)
             if !isPlainFolder {
                 try add(file: entry, relative: path)
             } else if !Self.skips(entry.lastPathComponent) {
