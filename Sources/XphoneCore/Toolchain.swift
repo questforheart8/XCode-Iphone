@@ -10,10 +10,12 @@ public struct ToolResult: Sendable {
 }
 
 /// The Swift frontend and the Mach-O linker, however they are reached.
-/// On iPhone they run inside the app (`EmbeddedCompiler`); on a computer they are programs (`CommandLineCompiler`).
+/// On iPhone they run inside the app (`EmbeddedCompiler`); on a computer they can be programs (`CommandLineCompiler`).
 public protocol Compiler {
     /// `arguments` are `swift-frontend` arguments, without `-frontend`.
     func compileSwift(_ arguments: [String]) throws -> ToolResult
+    /// `arguments` are clang's inner `-cc1` arguments, without `-cc1`.
+    func compileC(_ arguments: [String]) throws -> ToolResult
     /// `arguments` are `ld64.lld` arguments, without the program name.
     func link(_ arguments: [String]) throws -> ToolResult
 }
@@ -25,40 +27,46 @@ public struct SDKLayout: Sendable {
     public var sdkVersion: String
     /// Swift's resource folder: `shims`, `clang/include` and `iphoneos`.
     public var swiftResources: URL
+    /// Compiled SDK modules, kept between builds because making them takes minutes.
+    public var moduleCache: URL
     public var moduleSearchPaths: [URL]
     public var librarySearchPaths: [URL]
     public var frameworkSearchPaths: [URL]
     public var extraSwiftFlags: [String]
 
-    public init(sdk: URL?, sdkVersion: String, swiftResources: URL, moduleSearchPaths: [URL] = [],
+    public init(sdk: URL?, sdkVersion: String, swiftResources: URL, moduleCache: URL, moduleSearchPaths: [URL] = [],
                 librarySearchPaths: [URL] = [], frameworkSearchPaths: [URL] = [], extraSwiftFlags: [String] = []) {
         self.sdk = sdk
         self.sdkVersion = sdkVersion
         self.swiftResources = swiftResources
+        self.moduleCache = moduleCache
         self.moduleSearchPaths = moduleSearchPaths
         self.librarySearchPaths = librarySearchPaths
         self.frameworkSearchPaths = frameworkSearchPaths
         self.extraSwiftFlags = extraSwiftFlags
     }
 
-    /// Reads a prepared toolchain folder: `iPhoneOS.sdk` and `swift` side by side.
-    public static func prepared(at root: URL) throws -> SDKLayout {
-        let sdk = root.appendingPathComponent("iPhoneOS.sdk")
-        let swift = root.appendingPathComponent("swift")
-        let fm = FileManager.default
-        for needed in [sdk.appendingPathComponent("SDKSettings.json"), swift.appendingPathComponent("shims"),
-                       swift.appendingPathComponent("clang/include"), swift.appendingPathComponent("iphoneos")]
-        where !fm.fileExists(atPath: needed.path) {
-            throw BuildError.toolchainIncomplete("\(needed.lastPathComponent) is missing")
+    /// Arguments that every Swift compile needs.
+    func swiftArguments(deploymentTarget: String) -> [String] {
+        var arguments = [
+            "-target", "arm64-apple-ios\(deploymentTarget)",
+            "-enable-objc-interop",
+            "-Xllvm", "-aarch64-use-tbi",
+            "-swift-version", "5",
+            "-O",
+            "-resource-dir", swiftResources.path,
+            "-module-cache-path", moduleCache.path,
+            "-no-color-diagnostics", "-diagnostic-style", "llvm",
+        ]
+        if let sdk {
+            arguments += [
+                "-sdk", sdk.path,
+                "-target-sdk-version", sdkVersion, "-target-sdk-name", "iphoneos\(sdkVersion)",
+                "-disable-modules-validate-system-headers",
+                "-Xcc", "-isysroot", "-Xcc", sdk.path,
+            ]
         }
-        struct Settings: Decodable { let Version: String }
-        let settings = try JSONDecoder().decode(
-            Settings.self, from: Data(contentsOf: sdk.appendingPathComponent("SDKSettings.json")))
-        return SDKLayout(
-            sdk: sdk, sdkVersion: settings.Version, swiftResources: swift,
-            moduleSearchPaths: [swift.appendingPathComponent("iphoneos")],
-            librarySearchPaths: [sdk.appendingPathComponent("usr/lib/swift"), swift.appendingPathComponent("iphoneos")],
-            frameworkSearchPaths: [sdk.appendingPathComponent("System/Library/Frameworks")],
-            extraSwiftFlags: ["-enable-cross-import-overlays"])
+        for path in moduleSearchPaths { arguments += ["-I", path.path] }
+        return arguments + extraSwiftFlags
     }
 }

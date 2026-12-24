@@ -1,6 +1,6 @@
 .build/
 .toolchain/
-*.xcodeproj
+App/*.xcodeproj
 *.ipa
 *.dylib
 *.sdk

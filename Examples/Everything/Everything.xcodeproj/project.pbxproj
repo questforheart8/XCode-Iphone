@@ -1,0 +1,23 @@
+// !$*UTF8*$!
+{ objects = {
+P = { isa = PBXProject; targets = (A, F, W); buildConfigurationList = PL; mainGroup = G; packageReferences = (R); };
+R = { isa = XCLocalSwiftPackageReference; relativePath = Pkg; };
+G = { isa = PBXGroup; children = (GA, GF, GW); sourceTree = "<group>"; };
+GA = { isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+GF = { isa = PBXFileSystemSynchronizedRootGroup; path = Kit; sourceTree = "<group>"; };
+GW = { isa = PBXFileSystemSynchronizedRootGroup; path = Widget; sourceTree = "<group>"; };
+A = { isa = PBXNativeTarget; name = Everything; productType = "com.apple.product-type.application"; fileSystemSynchronizedGroups = (GA); dependencies = (D1, D2); packageProductDependencies = (PP); buildConfigurationList = AL; };
+F = { isa = PBXNativeTarget; name = Kit; productType = "com.apple.product-type.framework"; fileSystemSynchronizedGroups = (GF); buildConfigurationList = FL; };
+W = { isa = PBXNativeTarget; name = Widget; productType = "com.apple.product-type.app-extension"; fileSystemSynchronizedGroups = (GW); buildConfigurationList = WL; };
+PP = { isa = XCSwiftPackageProductDependency; productName = Maths; };
+D1 = { isa = PBXTargetDependency; target = F; };
+D2 = { isa = PBXTargetDependency; target = W; };
+PL = { isa = XCConfigurationList; buildConfigurations = (PC); };
+PC = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; }; };
+AL = { isa = XCConfigurationList; buildConfigurations = (AC); };
+AC = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.xphone.everything; }; };
+FL = { isa = XCConfigurationList; buildConfigurations = (FC); };
+FC = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.xphone.kit; }; };
+WL = { isa = XCConfigurationList; buildConfigurations = (WC); };
+WC = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.xphone.everything.widget; }; };
+}; rootObject = P; }

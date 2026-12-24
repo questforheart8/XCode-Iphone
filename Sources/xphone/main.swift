@@ -1,38 +1,64 @@
 import Foundation
 import XphoneCore
 
+// The same build as in the app, as a command for testing on a computer.
+let usage = """
+usage: xphone build [--proof] <project> <work folder> <swift bin folder> <ld64.lld> <toolchain folder>
+       xphone import <Xcode .xip> <toolchain folder>
+       xphone prepare <swift bin folder> <ld64.lld> <toolchain folder>
+       xphone new <SwiftUI|UIKit> <name> <folder>
+
+The toolchain folder holds "swift", made by scripts/prepare-proof.sh, and "sdk", made by import and prepare.
+"""
 var arguments = Array(CommandLine.arguments.dropFirst())
-let proof = arguments.first == "--proof"
-if proof { arguments.removeFirst() }
-guard arguments.count == 5 else {
-    print("usage: xphone [--proof] <project> <work folder> <swift-frontend> <ld64.lld> <toolchain folder>")
+let action = arguments.isEmpty ? "" : arguments.removeFirst()
+let isProof = arguments.first == "--proof"
+if isProof { arguments.removeFirst() }
+let counts = ["build": 5, "import": 2, "prepare": 3, "new": 3]
+guard counts[action] == arguments.count else {
+    print(usage)
     exit(64)
 }
 let paths = arguments.map { URL(fileURLWithPath: $0) }
+let toolchain = paths.last!
+let store = SDKStore(root: toolchain.appendingPathComponent("sdk"), swiftResources: toolchain.appendingPathComponent("swift"))
+
+func compiler(_ bin: URL, _ linker: URL) -> CommandLineCompiler {
+    CommandLineCompiler(frontend: bin.appendingPathComponent("swift-frontend"), clang: bin.appendingPathComponent("clang"), linker: linker)
+}
+
+/// No Apple files: an open-source standard library module, hand-written UIKit declarations and link stubs.
+func proofLayout() -> SDKLayout {
+    let stubs = toolchain.appendingPathComponent("stubs")
+    return SDKLayout(
+        sdk: nil, sdkVersion: "16.0", swiftResources: toolchain.appendingPathComponent("swift"),
+        moduleCache: paths[1].appendingPathComponent("../ModuleCache").standardized,
+        moduleSearchPaths: [toolchain.appendingPathComponent("swift/iphoneos"), toolchain.appendingPathComponent("MiniUIKit")],
+        librarySearchPaths: [stubs], frameworkSearchPaths: [stubs],
+        extraSwiftFlags: ["-disable-implicit-concurrency-module-import", "-disable-implicit-string-processing-module-import",
+                          "-disable-objc-attr-requires-foundation-module"])
+}
 
 do {
-    let layout: SDKLayout
-    if proof {
-        // No Apple files: an open-source standard library module, hand-written UIKit declarations and link stubs.
-        layout = SDKLayout(
-            sdk: nil, sdkVersion: "16.0", swiftResources: paths[4].appendingPathComponent("swift"),
-            moduleSearchPaths: [paths[4].appendingPathComponent("swift/iphoneos"),
-                                paths[4].appendingPathComponent("MiniUIKit")],
-            librarySearchPaths: [paths[4].appendingPathComponent("stubs")],
-            frameworkSearchPaths: [paths[4].appendingPathComponent("stubs")],
-            extraSwiftFlags: ["-disable-implicit-concurrency-module-import",
-                              "-disable-implicit-string-processing-module-import",
-                              "-disable-objc-attr-requires-foundation-module"])
-    } else {
-        layout = try .prepared(at: paths[4])
+    switch action {
+    case "import":
+        var shown = -1
+        try store.importXcode(paths[0]) { part in
+            if Int(part * 20) > shown { shown = Int(part * 20); print("\(shown * 5)%") }
+        }
+    case "prepare": try store.prepare(with: compiler(paths[0], paths[1]), progress: { print($0) })
+    case "new":
+        let template: ProjectTemplate = arguments[0] == "UIKit" ? .uiKit : .swiftUI
+        print(try template.create(named: arguments[1], bundleIdentifier: "com.xphone.\(arguments[1])", in: paths[2]).path)
+    default:
+        let project = try Project.read(paths[0])
+        project.warnings.forEach { print("warning: \($0)") }
+        let output = try Builder(compiler: compiler(paths[2], paths[3]), layout: isProof ? proofLayout() : store.layout())
+            .build(project, in: paths[1], progress: { print($0) })
+        output.diagnostics.forEach { print($0) }
+        print("Built \(output.ipa.path)")
     }
-    let project = try Project.read(paths[0])
-    project.warnings.forEach { print("warning: \($0)") }
-    let output = try Builder(compiler: CommandLineCompiler(frontend: paths[2], linker: paths[3]), layout: layout)
-        .build(project, in: paths[1]) { print($0) }
-    output.warnings.forEach { print($0) }
-    print("Built \(output.ipa.path)")
 } catch {
-    print("error: \(error)")
+    print("error: \(error.localizedDescription)")
     exit(1)
 }

@@ -4,17 +4,21 @@ import Foundation
 /// Runs the same compiler as separate programs, to test builds on a computer.
 public struct CommandLineCompiler: Compiler {
     let frontend: URL
+    let clang: URL
     let linker: URL
 
     /// `linker` must be LLVM's own `ld64.lld`. The one in Swift's Linux download refuses to link for iOS.
-    public init(frontend: URL, linker: URL) {
+    public init(frontend: URL, clang: URL, linker: URL) {
         self.frontend = frontend
+        self.clang = clang
         self.linker = linker
     }
 
     public func compileSwift(_ arguments: [String]) throws -> ToolResult {
         try run(frontend, ["-frontend"] + arguments)
     }
+
+    public func compileC(_ arguments: [String]) throws -> ToolResult { try run(clang, ["-cc1"] + arguments) }
 
     public func link(_ arguments: [String]) throws -> ToolResult { try run(linker, arguments) }
 

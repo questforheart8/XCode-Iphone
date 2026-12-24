@@ -1,0 +1,312 @@
+import Foundation
+
+/// Reads the app target of an `.xcodeproj`: which files it builds, and the settings that matter for an IPA.
+struct XcodeProject {
+    enum ReadError: Error, LocalizedError {
+        case unreadable(String)
+        case noAppTarget
+        var errorDescription: String? {
+            switch self {
+            case .unreadable(let why): return "The Xcode project file can't be read: \(why)."
+            case .noAppTarget: return "The Xcode project has no iPhone app target."
+            }
+        }
+    }
+
+    let targetName: String
+    /// Files and folders in the target's build phases. Folders stand for everything inside them.
+    private(set) var sources: [URL] = []
+    private(set) var resources: [URL] = []
+    /// Folders that Xcode 16 and later keep in step with the disk, and the files left out of them.
+    private(set) var syncedFolders: [URL] = []
+    private(set) var excluded: Set<String> = []
+    private(set) var frameworks: [String] = []
+    private(set) var warnings: [String] = []
+    let settings: [String: String]
+    /// Other targets that this one needs, by their id in the project file.
+    private(set) var extensionTargets: [String] = []
+    private(set) var frameworkTargets: [String] = []
+    /// Names of the package products this target uses.
+    private(set) var packageProducts: [String] = []
+    /// Every package the project mentions.
+    private(set) var packages: [PackageReference] = []
+
+    private typealias Object = [String: Any]
+    private let objects: [String: Object]
+    private var parents: [String: String] = [:]
+    private let root: URL
+
+    /// `file` is the `.xcodeproj` folder. Without a `target`, the first iPhone app target is read.
+    init(_ file: URL, target wanted: String? = nil) throws {
+        root = file.deletingLastPathComponent().standardizedFileURL
+        let data = try Data(contentsOf: file.appendingPathComponent("project.pbxproj"))
+        guard let top = (try? OldPlist.parse(data))?.value as? Object,
+              let raw = top["objects"] as? Object, let rootID = top["rootObject"] as? String else {
+            throw ReadError.unreadable("its format is unknown")
+        }
+        let objects = raw.compactMapValues { $0 as? Object }
+        self.objects = objects
+
+        let project = objects[rootID] ?? [:]
+        let targetIDs = project["targets"] as? [String] ?? []
+        let apps = targetIDs.compactMap { objects[$0] }.filter { Self.product($0) == "application" }
+        guard let target = wanted.map({ objects[$0] ?? [:] })
+                ?? apps.first(where: { Self.isForIPhone($0, project, objects) }) ?? apps.first else {
+            throw ReadError.noAppTarget
+        }
+        targetName = target["name"] as? String ?? "App"
+        settings = Self.settings(project, objects).merging(Self.settings(target, objects)) { $1 }
+        for id in target["dependencies"] as? [String] ?? [] {
+            guard let other = objects[id]?["target"] as? String, let object = objects[other] else { continue }
+            switch Self.product(object) {
+            case "app-extension": extensionTargets.append(other)
+            case "framework", "library.static": frameworkTargets.append(other)
+            case let kind: warnings.append("\(object["name"] as? String ?? "A target") was left out: Xphone can't build \(kind) targets.")
+            }
+        }
+
+        for (id, object) in objects {
+            for child in object["children"] as? [String] ?? [] { parents[child] = id }
+        }
+        for id in target["buildPhases"] as? [String] ?? [] { read(phase: objects[id] ?? [:]) }
+        for id in target["fileSystemSynchronizedGroups"] as? [String] ?? [] {
+            guard let folder = url(of: id) else { continue }
+            syncedFolders.append(folder)
+            for exception in objects[id]?["exceptions"] as? [String] ?? [] {
+                for path in objects[exception]?["membershipExceptions"] as? [String] ?? [] {
+                    excluded.insert(folder.appendingPathComponent(path).standardizedFileURL.path)
+                }
+            }
+        }
+        packageProducts = (target["packageProductDependencies"] as? [String] ?? [])
+            .compactMap { objects[$0]?["productName"] as? String }
+        for id in project["packageReferences"] as? [String] ?? [] {
+            guard let object = objects[id] else { continue }
+            if let path = object["relativePath"] as? String {
+                packages.append(PackageReference(location: .folder(root.appendingPathComponent(path).standardizedFileURL)))
+            } else if let link = object["repositoryURL"] as? String {
+                let rule = object["requirement"] as? Object ?? [:]
+                func text(_ key: String) -> String { rule[key] as? String ?? "" }
+                let requirement: PackageReference.Requirement
+                switch rule["kind"] as? String {
+                case "exactVersion": requirement = .exact(text("version"))
+                case "branch": requirement = .branch(text("branch"))
+                case "revision": requirement = .revision(text("revision"))
+                case "upToNextMinorVersion": requirement = .upToNextMinor(text("minimumVersion"))
+                case "versionRange": requirement = .range(text("minimumVersion"), text("maximumVersion"))
+                default: requirement = .upToNextMajor(text("minimumVersion"))
+                }
+                packages.append(PackageReference(location: .link(link, requirement)))
+            }
+        }
+    }
+
+    /// The last part of a product type, such as `application`.
+    private static func product(_ target: Object) -> String {
+        (target["productType"] as? String ?? "script").replacingOccurrences(of: "com.apple.product-type.", with: "")
+    }
+
+    private mutating func read(phase: Object) {
+        let files = (phase["files"] as? [String] ?? []).compactMap { objects[$0]?["fileRef"] as? String }
+        switch phase["isa"] as? String {
+        case "PBXSourcesBuildPhase": sources += files.flatMap(expand)
+        case "PBXResourcesBuildPhase": resources += files.flatMap(expand)
+        case "PBXFrameworksBuildPhase":
+            for id in files {
+                let name = ((objects[id]?["path"] as? String ?? "") as NSString).lastPathComponent
+                if name.hasSuffix(".framework"), objects[id]?["sourceTree"] as? String == "SDKROOT" {
+                    frameworks.append(String(name.dropLast(10)))
+                } else if objects[id]?["sourceTree"] as? String == "BUILT_PRODUCTS_DIR" {
+                    continue  // Made by another target of the project.
+                } else if !name.isEmpty {
+                    warnings.append("\(name) was left out: only Apple's frameworks can be linked yet.")
+                }
+            }
+        case "PBXShellScriptBuildPhase":
+            warnings.append("The build script \"\(phase["name"] as? String ?? "Run Script")\" was skipped: iOS can't run scripts.")
+        case "PBXCopyFilesBuildPhase":
+            // Extensions and frameworks are put in place by Xphone itself.
+            let kinds = Set(files.map { ((objects[$0]?["path"] as? String ?? "") as NSString).pathExtension })
+            if !kinds.isSubset(of: ["appex", "framework"]) { warnings.append("The \"\(phase["name"] as? String ?? "Copy Files")\" step was skipped.") }
+        default: break
+        }
+    }
+
+    /// Translated files are listed as a group with one child per language.
+    private func expand(_ id: String) -> [URL] {
+        if let children = objects[id]?["children"] as? [String], objects[id]?["isa"] as? String == "PBXVariantGroup" {
+            return children.compactMap(url)
+        }
+        return url(of: id).map { [$0] } ?? []
+    }
+
+    private func url(of id: String) -> URL? {
+        var parts: [String] = [], current: String? = id, visited: Set<String> = []
+        while let key = current, visited.insert(key).inserted, let object = objects[key] {
+            let path = object["path"] as? String
+            switch object["sourceTree"] as? String {
+            case "<group>", nil: if let path { parts.insert(path, at: 0) }
+            case "SOURCE_ROOT":
+                if let path { parts.insert(path, at: 0) }
+                return parts.reduce(root) { $0.appendingPathComponent($1) }.standardizedFileURL
+            default: return nil
+            }
+            current = parents[key]
+        }
+        return parts.isEmpty ? nil : parts.reduce(root) { $0.appendingPathComponent($1) }.standardizedFileURL
+    }
+
+    private static func settings(_ owner: Object, _ objects: [String: Object]) -> [String: String] {
+        let list = objects[owner["buildConfigurationList"] as? String ?? ""] ?? [:]
+        let all = (list["buildConfigurations"] as? [String] ?? []).compactMap { objects[$0] }
+        let chosen = all.first { $0["name"] as? String == "Release" } ?? all.first
+        return (chosen?["buildSettings"] as? Object ?? [:]).compactMapValues { value in
+            value as? String ?? (value as? [String])?.joined(separator: " ")
+        }
+    }
+
+    private static func isForIPhone(_ target: Object, _ project: Object, _ objects: [String: Object]) -> Bool {
+        let all = settings(project, objects).merging(settings(target, objects)) { $1 }
+        return all["SDKROOT"] == "iphoneos" || (all["SUPPORTED_PLATFORMS"]?.contains("iphoneos") ?? false)
+    }
+
+    /// A build setting with `$(OTHER)` filled in, or nil if it is missing or uses something unknown.
+    func setting(_ name: String, depth: Int = 0) -> String? {
+        if name == "TARGET_NAME" { return targetName }
+        if name == "SRCROOT" || name == "PROJECT_DIR" { return root.path }
+        if name == "PRODUCT_NAME", settings[name] == nil { return targetName }
+        guard depth < 8, let value = settings[name] else { return nil }
+        return expand(value, depth: depth)
+    }
+
+    func expand(_ value: String, depth: Int = 0) -> String? {
+        var result = value
+        while let start = result.range(of: "$("), let end = result.range(of: ")", range: start.upperBound..<result.endIndex) {
+            let parts = result[start.upperBound..<end.lowerBound].split(separator: ":")
+            guard let name = parts.first, var text = setting(String(name), depth: depth + 1) else { return nil }
+            if parts.contains("c99extidentifier") { text = Project.identifier(from: text) }
+            if parts.contains("rfc1034identifier") { text = Project.identifier(from: text).replacingOccurrences(of: "_", with: "-") }
+            result.replaceSubrange(start.lowerBound..<end.upperBound, with: text)
+        }
+        return result
+    }
+}
+
+/// Reads the old text property list format that Xcode uses for `project.pbxproj`.
+/// Foundation reads it on Apple systems only.
+indirect enum OldPlist {
+    case string(String), array([OldPlist]), dictionary([(String, OldPlist)])
+
+    var value: Any {
+        switch self {
+        case .string(let text): return text
+        case .array(let items): return items.map(\.value).allStrings ?? items.map(\.value)
+        case .dictionary(let pairs):
+            return Dictionary(pairs.map { ($0.0, $0.1.value) }, uniquingKeysWith: { $1 })
+        }
+    }
+
+    struct Failure: Error {}
+
+    static func parse(_ data: Data) throws -> OldPlist {
+        var parser = Parser(text: [UInt8](data))
+        let result = try parser.value(depth: 0)
+        parser.skipSpace()
+        guard parser.index == parser.text.count else { throw Failure() }
+        return result
+    }
+
+    private struct Parser {
+        let text: [UInt8]
+        var index = 0
+
+        mutating func skipSpace() {
+            while index < text.count {
+                if text[index] <= 0x20 { index += 1; continue }
+                guard text[index] == UInt8(ascii: "/"), index + 1 < text.count else { return }
+                if text[index + 1] == UInt8(ascii: "/") {
+                    while index < text.count, text[index] != 0x0a { index += 1 }
+                } else if text[index + 1] == UInt8(ascii: "*") {
+                    index += 2
+                    while index + 1 < text.count, !(text[index] == UInt8(ascii: "*") && text[index + 1] == UInt8(ascii: "/")) {
+                        index += 1
+                    }
+                    index += 2
+                } else { return }
+            }
+        }
+
+        mutating func take(_ character: Character) throws {
+            skipSpace()
+            guard index < text.count, text[index] == character.asciiValue else { throw Failure() }
+            index += 1
+        }
+
+        mutating func peek() throws -> UInt8 {
+            skipSpace()
+            guard index < text.count else { throw Failure() }
+            return text[index]
+        }
+
+        mutating func value(depth: Int) throws -> OldPlist {
+            guard depth < 64 else { throw Failure() }
+            switch try peek() {
+            case UInt8(ascii: "{"):
+                index += 1
+                var pairs: [(String, OldPlist)] = []
+                while try peek() != UInt8(ascii: "}") {
+                    let key = try string()
+                    try take("=")
+                    pairs.append((key, try value(depth: depth + 1)))
+                    try take(";")
+                }
+                index += 1
+                return .dictionary(pairs)
+            case UInt8(ascii: "("):
+                index += 1
+                var items: [OldPlist] = []
+                while try peek() != UInt8(ascii: ")") {
+                    items.append(try value(depth: depth + 1))
+                    if try peek() == UInt8(ascii: ",") { index += 1 }
+                }
+                index += 1
+                return .array(items)
+            default: return .string(try string())
+            }
+        }
+
+        mutating func string() throws -> String {
+            guard try peek() == UInt8(ascii: "\"") else {
+                let start = index
+                while index < text.count, text[index] > 0x20, !"{}()=;,\"".utf8.contains(text[index]) { index += 1 }
+                guard index > start else { throw Failure() }
+                return String(decoding: text[start..<index], as: UTF8.self)
+            }
+            index += 1
+            var bytes: [UInt8] = []
+            while index < text.count, text[index] != UInt8(ascii: "\"") {
+                if text[index] == UInt8(ascii: "\\"), index + 1 < text.count {
+                    index += 1
+                    switch text[index] {
+                    case UInt8(ascii: "n"): bytes.append(0x0a)
+                    case UInt8(ascii: "t"): bytes.append(0x09)
+                    default: bytes.append(text[index])
+                    }
+                } else {
+                    bytes.append(text[index])
+                }
+                index += 1
+            }
+            guard index < text.count else { throw Failure() }
+            index += 1
+            return String(decoding: bytes, as: UTF8.self)
+        }
+    }
+}
+
+private extension Array where Element == Any {
+    var allStrings: [String]? {
+        let strings = compactMap { $0 as? String }
+        return strings.count == count ? strings : nil
+    }
+}

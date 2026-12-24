@@ -8,6 +8,7 @@ import Foundation
 public final class EmbeddedCompiler: Compiler {
     private typealias Run = @convention(c) (Int32, UnsafePointer<UnsafePointer<CChar>?>?) -> Int32
     private let swift: Run
+    private let clang: Run
     private let linker: Run
 
     public init(engine: URL) throws {
@@ -20,10 +21,13 @@ public final class EmbeddedCompiler: Compiler {
             return unsafeBitCast(address, to: Run.self)
         }
         swift = try symbol("xtool_swift_frontend_run")
+        clang = try symbol("xtool_clang_frontend_run")
         linker = try symbol("xtool_lld_macho_run")
     }
 
     public func compileSwift(_ arguments: [String]) throws -> ToolResult { try call(swift, arguments) }
+
+    public func compileC(_ arguments: [String]) throws -> ToolResult { try call(clang, arguments) }
 
     public func link(_ arguments: [String]) throws -> ToolResult {
         let result = try call(linker, arguments)

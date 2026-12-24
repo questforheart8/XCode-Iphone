@@ -1,0 +1,447 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// A Swift package that a project or another package asks for.
+struct PackageReference: Equatable, Sendable {
+    enum Requirement: Equatable, Sendable {
+        case exact(String), upToNextMajor(String), upToNextMinor(String), range(String, String), branch(String), revision(String)
+
+        /// The newest of some version tags that fits.
+        func newest(of tags: [String]) -> String? {
+            let versions = tags.compactMap { tag in Version(tag).map { (tag, $0) } }.sorted { $0.1 < $1.1 }
+            func pick(_ low: String, _ high: (Version) -> Version?) -> String? {
+                guard let low = Version(low), let high = high(low) else { return nil }
+                return versions.last { $0.1 >= low && $0.1 < high }?.0
+            }
+            switch self {
+            case .exact(let text): return versions.first { $0.1 == Version(text) }?.0
+            case .upToNextMajor(let text): return pick(text) { Version(major: $0.major + 1, minor: 0, patch: 0) }
+            case .upToNextMinor(let text): return pick(text) { Version(major: $0.major, minor: $0.minor + 1, patch: 0) }
+            case .range(let low, let high): return pick(low) { _ in Version(high) }
+            case .branch, .revision: return nil
+            }
+        }
+    }
+    struct Version: Comparable {
+        var major: Int, minor: Int, patch: Int
+        init(major: Int, minor: Int, patch: Int) { (self.major, self.minor, self.patch) = (major, minor, patch) }
+        /// Test versions such as `2.0.0-beta` don't count.
+        init?(_ text: String) {
+            let parts = (text.hasPrefix("v") ? String(text.dropFirst()) : text).split(separator: ".").map { Int($0) }
+            guard (1...3).contains(parts.count), !parts.contains(nil) else { return nil }
+            let numbers = parts.compactMap { $0 } + [0, 0]
+            self.init(major: numbers[0], minor: numbers[1], patch: numbers[2])
+        }
+        static func < (a: Version, b: Version) -> Bool { (a.major, a.minor, a.patch) < (b.major, b.minor, b.patch) }
+    }
+    enum Location: Equatable, Sendable { case folder(URL), link(String, Requirement) }
+
+    let location: Location
+
+    /// How other packages call it: the last part of its address.
+    var identity: String {
+        switch location {
+        case .folder(let url): return url.lastPathComponent.lowercased()
+        case .link(let link, _):
+            let name = (link as NSString).lastPathComponent.lowercased()
+            return name.hasSuffix(".git") ? String(name.dropLast(4)) : name
+        }
+    }
+}
+
+public enum PackageError: Error, LocalizedError, Equatable {
+    case notDownloaded([String])
+    case unreadable(String, String)
+    case notOnGitHub(String)
+    case noVersion(String)
+    case missingProduct(String)
+    case loop(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notDownloaded(let names): return "These packages aren't downloaded yet: \(names.joined(separator: ", "))."
+        case .unreadable(let name, let why): return "The package \(name) can't be used: \(why)."
+        case .notOnGitHub(let link): return "Only packages on GitHub can be downloaded, not \(link)."
+        case .noVersion(let name): return "The package \(name) has no version that fits what the project asks for."
+        case .missingProduct(let name): return "No package offers \(name)."
+        case .loop(let name): return "The package target \(name) depends on itself."
+        }
+    }
+}
+
+/// The parts of a `Package.swift` that a build needs. The file is Swift code that normally gets run; iOS can't do that,
+/// so it is read as text. Manifests that work out their targets with code can't be understood this way.
+struct PackageManifest {
+    struct Target {
+        var name: String, kind: String, path: String?, publicHeaders: String?
+        var dependencies: [Dependency] = []
+        var exclude: [String] = [], sources: [String] = [], resources: [(path: String, copied: Bool)] = []
+        var swiftFlags: [String] = [], clangFlags: [String] = [], frameworks: [String] = []
+    }
+    enum Dependency: Equatable { case name(String), product(String, package: String?) }
+
+    var name = ""
+    var usesSwift6 = false
+    var products: [String: [String]] = [:]
+    var targets: [Target] = []
+    var packages: [PackageReference] = []
+
+    init(_ text: String, folder: URL) throws {
+        let folderName = folder.lastPathComponent
+        let first = text.split(whereSeparator: \.isNewline).first { $0.contains("swift-tools-version") } ?? ""
+        let digits = first.drop { !$0.isNumber }.prefix { $0.isNumber || $0 == "." }
+        usesSwift6 = (Double(digits.split(separator: ".").prefix(2).joined(separator: ".")) ?? 5) >= 6
+
+        guard let start = text.range(of: #"\bPackage\s*\("#, options: .regularExpression),
+              let call = Expression.parse(String(text[start.lowerBound...])) , case .call(_, let arguments) = call else {
+            throw PackageError.unreadable(folderName, "its Package.swift has an unusual form")
+        }
+        func argument(_ label: String, in list: [Expression.Argument]) -> Expression? { list.first { $0.label == label }?.value }
+        func strings(_ value: Expression?) -> [String] { value?.items.compactMap(\.text) ?? [] }
+
+        name = argument("name", in: arguments)?.text ?? folderName
+        for item in argument("products", in: arguments)?.items ?? [] {
+            guard case .call("library", let fields) = item, let name = argument("name", in: fields)?.text else { continue }
+            products[name] = strings(argument("targets", in: fields))
+        }
+        for item in argument("dependencies", in: arguments)?.items ?? [] {
+            guard case .call("package", let fields) = item else { continue }
+            if let path = argument("path", in: fields)?.text {
+                packages.append(PackageReference(location: .folder(folder.appendingPathComponent(path).standardizedFileURL)))
+            } else if let link = argument("url", in: fields)?.text, let requirement = Self.requirement(fields) {
+                packages.append(PackageReference(location: .link(link, requirement)))
+            }
+        }
+        guard let list = argument("targets", in: arguments), case .array(let items) = list else {
+            throw PackageError.unreadable(folderName, "its Package.swift works out its targets with code")
+        }
+        for item in items {
+            guard case .call(let kind, let fields) = item, let name = argument("name", in: fields)?.text else {
+                throw PackageError.unreadable(folderName, "its Package.swift works out its targets with code")
+            }
+            var target = Target(name: name, kind: kind, path: argument("path", in: fields)?.text,
+                                publicHeaders: argument("publicHeadersPath", in: fields)?.text)
+            target.exclude = strings(argument("exclude", in: fields))
+            target.sources = strings(argument("sources", in: fields))
+            for dependency in argument("dependencies", in: fields)?.items ?? [] {
+                switch dependency {
+                case .string(let name): target.dependencies.append(.name(name))
+                case .call(let form, let inner):
+                    guard let name = argument("name", in: inner)?.text, Self.applies(argument("condition", in: inner)) else { continue }
+                    target.dependencies.append(form == "product"
+                        ? .product(name, package: argument("package", in: inner)?.text?.lowercased()) : .name(name))
+                default: break
+                }
+            }
+            for resource in argument("resources", in: fields)?.items ?? [] {
+                if case .call(let form, let inner) = resource, let path = inner.first?.value.text {
+                    target.resources.append((path, form != "process"))
+                }
+            }
+            func each(_ label: String, _ use: (String, String) -> Void) {
+                for setting in argument(label, in: fields)?.items ?? [] {
+                    guard case .call(let form, let inner) = setting else { continue }
+                    if Self.applies(inner.dropFirst().last { $0.label == nil || $0.label == "condition" }?.value) {
+                        use(form, inner.first?.value.text ?? "")
+                    }
+                }
+            }
+            each("swiftSettings") { form, value in
+                switch form {
+                case "define": target.swiftFlags += ["-D", value]
+                case "enableUpcomingFeature": target.swiftFlags += ["-enable-upcoming-feature", value]
+                case "enableExperimentalFeature": target.swiftFlags += ["-enable-experimental-feature", value]
+                default: break
+                }
+            }
+            for label in ["cSettings", "cxxSettings"] {
+                each(label) { form, value in
+                    if form == "define" { target.clangFlags += ["-D", value] }
+                    if form == "headerSearchPath" { target.clangFlags += ["-I", "$TARGET/" + value] }
+                }
+            }
+            each("linkerSettings") { form, value in if form == "linkedFramework" { target.frameworks.append(value) } }
+            targets.append(target)
+        }
+    }
+
+    private static func requirement(_ fields: [Expression.Argument]) -> PackageReference.Requirement? {
+        for field in fields.dropFirst() {
+            switch (field.label, field.value) {
+            case ("from", let value): return value.text.map { .upToNextMajor($0) }
+            case ("exact", let value): return value.text.map { .exact($0) }
+            case ("branch", let value): return value.text.map { .branch($0) }
+            case ("revision", let value): return value.text.map { .revision($0) }
+            case (nil, .range(let low, let high, let closed)):
+                guard closed, let top = PackageReference.Version(high) else { return .range(low, high) }
+                return .range(low, "\(top.major).\(top.minor).\(top.patch + 1)")
+            case (nil, .call(let form, let inner)):
+                let value = inner.first?.value.text ?? ""
+                switch form {
+                case "upToNextMinor": return .upToNextMinor(value)
+                case "exact": return .exact(value)
+                case "branch": return .branch(value)
+                case "revision": return .revision(value)
+                default: return .upToNextMajor(value)
+                }
+            default: continue
+            }
+        }
+        return nil
+    }
+
+    /// Whether a `.when(platforms: …)` condition includes iOS.
+    private static func applies(_ condition: Expression?) -> Bool {
+        guard case .call("when", let fields)? = condition else { return true }
+        if case .call("debug", _)? = fields.first(where: { $0.label == "configuration" })?.value { return false }
+        guard let platforms = fields.first(where: { $0.label == "platforms" })?.value.items else { return true }
+        return platforms.contains { if case .call("iOS", _) = $0 { return true } else { return false } }
+    }
+
+    /// Just enough of Swift's expressions for the lists and calls in a manifest.
+    indirect enum Expression {
+        struct Argument { let label: String?, value: Expression }
+        case string(String), array([Expression]), call(String, [Argument]), range(String, String, closed: Bool), other
+
+        var text: String? { if case .string(let text) = self { return text } else { return nil } }
+        var items: [Expression] { if case .array(let items) = self { return items } else { return [] } }
+
+        static func parse(_ text: String) -> Expression? {
+            var reader = Reader(text: Array(text))
+            return try? reader.value()
+        }
+
+        private struct Reader {
+            struct Failure: Error {}
+            let text: [Character]
+            var index = 0
+
+            mutating func skip() {
+                while index < text.count {
+                    if text[index].isWhitespace { index += 1 }
+                    else if starts("//") { while index < text.count, !text[index].isNewline { index += 1 } }
+                    else if starts("/*") { index += 2; while index < text.count, !starts("*/") { index += 1 }; index += 2 }
+                    else { return }
+                }
+            }
+            func starts(_ word: String) -> Bool {
+                index + word.count <= text.count && zip(text[index...], word).allSatisfy { $0 == $1 }
+            }
+            mutating func peek() throws -> Character {
+                skip()
+                guard index < text.count else { throw Failure() }
+                return text[index]
+            }
+            mutating func string() throws -> String {
+                index += 1
+                var result = ""
+                while index < text.count, text[index] != "\"" {
+                    if text[index] == "\\" { index += 1; if index < text.count, text[index] == "(" { throw Failure() } }
+                    guard index < text.count, !text[index].isNewline else { throw Failure() }
+                    result.append(text[index])
+                    index += 1
+                }
+                index += 1
+                return result
+            }
+            mutating func value() throws -> Expression {
+                let first = try peek()
+                var result: Expression
+                if first == "\"" {
+                    let low = try string()
+                    skip()
+                    guard starts("..<") || starts("...") else { return .string(low) }
+                    let closed = starts("...")
+                    index += 3
+                    guard try peek() == "\"" else { throw Failure() }
+                    return .range(low, try string(), closed: closed)
+                } else if first == "[" {
+                    index += 1
+                    var items: [Expression] = []
+                    while try peek() != "]" {
+                        items.append(try value())
+                        if try peek() == "," { index += 1 }
+                    }
+                    index += 1
+                    result = .array(items)
+                } else if first == "." || first == "_" || first.isLetter {
+                    var name = ""
+                    repeat {
+                        if text[index] == "." { index += 1; name = "" }
+                        while index < text.count, text[index].isLetter || text[index].isNumber || text[index] == "_" {
+                            name.append(text[index])
+                            index += 1
+                        }
+                    } while index < text.count && text[index] == "."
+                    var arguments: [Argument] = []
+                    skip()
+                    if index < text.count, text[index] == "(" {
+                        index += 1
+                        while try peek() != ")" {
+                            arguments.append(Argument(label: label(), value: try value()))
+                            if try peek() == "," { index += 1 }
+                        }
+                        index += 1
+                    }
+                    result = .call(name, arguments)
+                } else if first.isNumber {
+                    while index < text.count, text[index].isNumber || text[index] == "." { index += 1 }
+                    result = .other
+                } else {
+                    throw Failure()
+                }
+                skip()
+                // `[…] + […]` and the like: something is worked out here, so the value isn't known.
+                while index < text.count, "+?:".contains(text[index]) {
+                    index += 1
+                    _ = try value()
+                    result = .other
+                    skip()
+                }
+                return result
+            }
+            mutating func label() -> String? {
+                skip()
+                var end = index
+                while end < text.count, text[end].isLetter || text[end].isNumber || text[end] == "_" { end += 1 }
+                guard end > index, end < text.count, text[end] == ":" else { return nil }
+                defer { index = end + 1 }
+                return String(text[index..<end])
+            }
+        }
+    }
+}
+
+/// Finds and downloads the packages of a project. They are kept in the project's hidden `.xphone` folder.
+public struct PackageStore: Sendable {
+    let folder: URL
+    let token: String?
+    let http: HTTP?
+
+    public init(project: URL, token: String? = nil, http: HTTP? = nil) {
+        folder = project.appendingPathComponent(".xphone/Packages")
+        self.token = token
+        self.http = http
+    }
+
+    func location(of package: PackageReference) -> URL {
+        if case .folder(let url) = package.location { return url }
+        return folder.appendingPathComponent(package.identity)
+    }
+
+    private func manifest(at url: URL) throws -> PackageManifest {
+        // Packages can carry a second manifest for newer Swift versions.
+        let names = ["Package@swift-6.3.swift", "Package@swift-6.2.swift", "Package@swift-6.1.swift", "Package@swift-6.0.swift", "Package.swift"]
+        guard let file = names.map(url.appendingPathComponent).first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw PackageError.unreadable(url.lastPathComponent, "it has no Package.swift")
+        }
+        return try PackageManifest(String(contentsOf: file, encoding: .utf8), folder: url)
+    }
+
+    /// Downloads what is missing, including the packages that packages need.
+    public func download(for project: URL, progress: @Sendable (String) -> Void = { _ in }) async throws {
+        guard let file = try Project.xcodeProjectFile(in: project) else { return }
+        var waiting = try XcodeProject(file).packages, seen: Set<String> = []
+        while !waiting.isEmpty {
+            let package = waiting.removeFirst()
+            guard seen.insert(package.identity).inserted else { continue }
+            let target = location(of: package)
+            if case .link(let link, let requirement) = package.location, !isCurrent(target, link, requirement) {
+                progress("Downloading \(package.identity)")
+                try await fetch(package.identity, link, requirement, to: target)
+            }
+            waiting += try manifest(at: target).packages
+        }
+    }
+
+    private func note(_ link: String, _ requirement: PackageReference.Requirement) -> String { "\(link)\n\(requirement)" }
+    private func noteFile(_ target: URL) -> URL { target.appendingPathComponent(".xphone-source") }
+    private func isCurrent(_ target: URL, _ link: String, _ requirement: PackageReference.Requirement) -> Bool {
+        (try? String(contentsOf: noteFile(target), encoding: .utf8)) == note(link, requirement)
+    }
+
+    private func fetch(_ identity: String, _ link: String, _ requirement: PackageReference.Requirement, to target: URL) async throws {
+        guard let (owner, repo) = try? GitHubSync.parse(link.replacingOccurrences(of: "git@github.com:", with: "github.com/")), let http else {
+            throw PackageError.notOnGitHub(link)
+        }
+        func get(_ path: String) async throws -> Data {
+            var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(owner)/\(repo)/\(path)")!)
+            request.setValue("Xphone", forHTTPHeaderField: "User-Agent")
+            if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+            let (data, response) = try await http(request)
+            guard response.statusCode == 200 else { throw GitHubSync.SyncError.service(response.statusCode, "downloading \(identity)") }
+            return data
+        }
+        let version: String
+        switch requirement {
+        case .branch(let name), .revision(let name): version = name
+        default:
+            struct Tag: Decodable { let name: String }
+            var tags: [String] = []
+            for page in 1...10 {
+                let next = try JSONDecoder().decode([Tag].self, from: await get("tags?per_page=100&page=\(page)"))
+                tags += next.map(\.name)
+                if next.count < 100 { break }
+            }
+            guard let best = requirement.newest(of: tags) else { throw PackageError.noVersion(identity) }
+            version = best
+        }
+        guard let escaped = version.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { throw PackageError.noVersion(identity) }
+        let fm = FileManager.default, staging = folder.appendingPathComponent(".new-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: staging) }
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        let archive = staging.appendingPathComponent("package.zip")
+        try await get("zipball/\(escaped)").write(to: archive)
+        let unpacked = try Unzip.unpack(archive, to: staging.appendingPathComponent("files"))
+        try Data(note(link, requirement).utf8).write(to: noteFile(unpacked))
+        if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+        try fm.moveItem(at: unpacked, to: target)
+    }
+
+    /// The package targets behind some products, each after the ones it needs.
+    func modules(for products: [String], from references: [PackageReference], deploymentTarget: String) throws -> [Project] {
+        var manifests: [(identity: String, folder: URL, manifest: PackageManifest)] = [], missing: [String] = []
+        var waiting = references, seen: Set<String> = []
+        while !waiting.isEmpty {
+            let reference = waiting.removeFirst()
+            guard seen.insert(reference.identity).inserted else { continue }
+            let place = location(of: reference)
+            guard FileManager.default.fileExists(atPath: place.path) else { missing.append(reference.identity); continue }
+            let manifest = try manifest(at: place)
+            manifests.append((reference.identity, place, manifest))
+            waiting += manifest.packages
+        }
+        guard missing.isEmpty else { throw PackageError.notDownloaded(missing) }
+
+        var result: [Project] = [], open: Set<String> = []
+        func add(target name: String, of package: (identity: String, folder: URL, manifest: PackageManifest)) throws {
+            guard !result.contains(where: { $0.name == name }) else { return }
+            guard open.insert(name).inserted else { throw PackageError.loop(name) }
+            defer { open.remove(name) }
+            guard let target = package.manifest.targets.first(where: { $0.name == name }) else { throw PackageError.missingProduct(name) }
+            guard target.kind == "target" else {
+                let why = ["macro": "it has a Swift macro, which iOS can't run", "plugin": "it has a build plug-in, which iOS can't run",
+                           "binaryTarget": "\(name) is ready-made, and only source code can be built"][target.kind]
+                throw PackageError.unreadable(package.manifest.name, why ?? "\(name) isn't a library")
+            }
+            for dependency in target.dependencies {
+                switch dependency {
+                case .name(let other):
+                    if package.manifest.targets.contains(where: { $0.name == other }) { try add(target: other, of: package) }
+                    else { try add(product: other, from: nil) }
+                case .product(let other, let identity): try add(product: other, from: identity)
+                }
+            }
+            result.append(try Project(packageTarget: target, manifest: package.manifest, folder: package.folder, deploymentTarget: deploymentTarget))
+        }
+        func add(product name: String, from identity: String?) throws {
+            guard let package = manifests.first(where: { $0.identity == identity && $0.manifest.products[name] != nil })
+                    ?? manifests.first(where: { $0.manifest.products[name] != nil }) else { throw PackageError.missingProduct(name) }
+            for target in package.manifest.products[name] ?? [] { try add(target: target, of: package) }
+        }
+        for product in products { try add(product: product, from: nil) }
+        return result
+    }
+}

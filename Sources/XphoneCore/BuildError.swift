@@ -1,29 +1,24 @@
 import Foundation
 
 public enum BuildError: Error, Equatable, CustomStringConvertible, LocalizedError {
-    case noSwiftFiles
+    case noSourceFiles
     case noEntryPoint
-    case invalidName(String)
-    case unsupportedFiles([String])
     case engineMissing(String)
     case engineCannotLinkAgain
     case toolchainIncomplete(String)
     case compileFailed([Diagnostic], log: String)
-    case linkFailed(String)
+    case linkFailed(String, log: String)
+    case invalidSettings(String)
     case notAnIOSExecutable(String)
 
     public var errorDescription: String? { description }
 
     public var description: String {
         switch self {
-        case .noSwiftFiles:
-            return "There are no Swift files in this project."
+        case .noSourceFiles:
+            return "There are no code files in this project."
         case .noEntryPoint:
             return "The project needs a starting point: a main.swift file, or a type marked @main."
-        case .invalidName(let name):
-            return "\"\(name)\" can't be used as an app name. Use at least one letter."
-        case .unsupportedFiles(let files):
-            return "Xphone can't build these files yet: " + files.joined(separator: ", ")
         case .engineMissing(let detail):
             return "The compiler could not be loaded: \(detail)"
         case .engineCannotLinkAgain:
@@ -33,8 +28,10 @@ public enum BuildError: Error, Equatable, CustomStringConvertible, LocalizedErro
         case .compileFailed(let diagnostics, let log):
             let errors = diagnostics.filter { $0.severity == .error }
             return errors.isEmpty ? "Compiling failed:\n\(log)" : errors.map(\.description).joined(separator: "\n")
-        case .linkFailed(let log):
-            return "Linking failed:\n\(log)"
+        case .linkFailed(let message, _):
+            return "Linking failed:\n\(message)"
+        case .invalidSettings(let problem):
+            return problem
         case .notAnIOSExecutable(let detail):
             return "The linked file is not a valid iPhone app executable: \(detail)"
         }

@@ -1,0 +1,103 @@
+import Foundation
+
+/// The iOS SDK on the phone: importing it from Xcode, and preparing it for the compiler.
+public struct SDKStore {
+    /// The SDK version that matches the compiler. Swift can't read an SDK made for a newer Swift.
+    public static let neededVersion = "26.5"
+    static let swiftVersion = "6.3.2"
+    /// Compiled one at a time, so the compiler's memory is freed in between.
+    static let preparedModules = ["Swift", "Foundation", "UIKit", "SwiftUI"]
+
+    let root: URL
+    /// Swift's resource folder, which comes with the app.
+    let swiftResources: URL
+    private let fm = FileManager.default
+
+    public init(root: URL, swiftResources: URL) {
+        self.root = root
+        self.swiftResources = swiftResources
+    }
+
+    public enum Status: Equatable, Sendable { case missing, needsPreparing, ready }
+
+    private var sdk: URL { root.appendingPathComponent("iPhoneOS.sdk") }
+    private var marker: URL { root.appendingPathComponent("prepared.txt") }
+    private var moduleCache: URL { root.appendingPathComponent("ModuleCache") }
+    /// Compiled modules contain full paths. iOS can move the app's folder in an update, so the path is part of this.
+    private var markerText: String { "\(sdk.path)\n\(swiftResources.path)\n\(Self.neededVersion)" }
+
+    public var status: Status {
+        guard fm.fileExists(atPath: sdk.appendingPathComponent("SDKSettings.json").path) else { return .missing }
+        return (try? String(contentsOf: marker, encoding: .utf8)) == markerText ? .ready : .needsPreparing
+    }
+
+    public func layout() throws -> SDKLayout {
+        for part in ["shims/module.modulemap", "clang/include/stddef.h",
+                     "iphoneos/Swift.swiftmodule/arm64-apple-ios.swiftmodule"]
+        where !fm.fileExists(atPath: swiftResources.appendingPathComponent(part).path) {
+            throw BuildError.toolchainIncomplete("\(part) is missing from the app")
+        }
+        return SDKLayout(
+            sdk: sdk, sdkVersion: try Self.version(of: sdk), swiftResources: swiftResources, moduleCache: moduleCache,
+            moduleSearchPaths: [swiftResources.appendingPathComponent("iphoneos")],
+            librarySearchPaths: [sdk.appendingPathComponent("usr/lib"), sdk.appendingPathComponent("usr/lib/swift"),
+                                 root.appendingPathComponent("lib")],
+            frameworkSearchPaths: [sdk.appendingPathComponent("System/Library/Frameworks")],
+            extraSwiftFlags: ["-enable-cross-import-overlays"])
+    }
+
+    /// Imports the SDK from an Xcode `.xip`. An SDK that is already there stays until the new one is complete.
+    public func importXcode(
+        _ archive: URL, decompress: @escaping XcodeArchive.Decompress = XcodeArchive.systemDecompress,
+        isCancelled: () -> Bool = { false }, progress: (Double) -> Void
+    ) throws {
+        let parent = root.deletingLastPathComponent()
+        let staging = parent.appendingPathComponent(root.lastPathComponent + ".importing")
+        try? fm.removeItem(at: staging)  // Left over if iOS closed the app during an import.
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        do {
+            try XcodeArchive(archive, decompress: decompress)
+                .extractSDK(to: staging, isCancelled: isCancelled, progress: progress)
+            let version = try Self.version(of: staging.appendingPathComponent("iPhoneOS.sdk"))
+            guard version == Self.neededVersion else {
+                throw ArchiveError.wrongSDK(found: version, needed: Self.neededVersion)
+            }
+            if fm.fileExists(atPath: root.path) { try fm.removeItem(at: root) }
+            try fm.moveItem(at: staging, to: root)
+        } catch {
+            try? fm.removeItem(at: staging)
+            throw error
+        }
+    }
+
+    /// Compiles the SDK's main modules once, so later builds are quick and the slow part shows its progress.
+    public func prepare(with compiler: Compiler, progress: (String) -> Void = { _ in }) throws {
+        try? fm.removeItem(at: marker)
+        try? fm.removeItem(at: moduleCache)
+        try fm.createDirectory(at: moduleCache, withIntermediateDirectories: true)
+        let layout = try layout()
+        let source = root.appendingPathComponent("Prepare.swift")
+        let object = root.appendingPathComponent("Prepare.o")
+        defer { [source, object].forEach { try? fm.removeItem(at: $0) } }
+
+        for (index, module) in Self.preparedModules.enumerated() {
+            progress("Preparing \(module) (\(index + 1) of \(Self.preparedModules.count))")
+            try Data("import \(module)\n".utf8).write(to: source)
+            let result = try compiler.compileSwift(
+                ["-c", source.path] + layout.swiftArguments(deploymentTarget: Project.defaultDeploymentTarget)
+                    + ["-parse-as-library", "-module-name", "XphonePrepare", "-o", object.path])
+            guard result.exitCode == 0 else {
+                throw BuildError.compileFailed(Diagnostic.parse(result.log), log: result.log)
+            }
+        }
+        try Data(markerText.utf8).write(to: marker, options: .atomic)
+    }
+
+    public func remove() throws { try fm.removeItem(at: root) }
+
+    private static func version(of sdk: URL) throws -> String {
+        struct Settings: Decodable { let Version: String }
+        return try JSONDecoder().decode(
+            Settings.self, from: Data(contentsOf: sdk.appendingPathComponent("SDKSettings.json"))).Version
+    }
+}
