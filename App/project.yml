@@ -6,18 +6,43 @@ targets:
   Xphone:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources:
+      - Sources
+      - Assets.xcassets
+      - { path: Licenses.txt, buildPhase: resources }
+      - { path: ../NOTICE.md, buildPhase: resources }
+      # Swift's own headers and standard library module, made by scripts/prepare-proof.sh.
+      - { path: ../.toolchain/swift, type: folder, buildPhase: resources }
     dependencies:
       - package: XphoneCore
       - framework: ../.toolchain/engine/libXToolCompilerEngine.dylib
         embed: true
         link: false
         codeSign: false
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Xphone
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        # Shows the projects in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        # Lets other apps hand over crash files, zips and the Xcode download.
+        UTImportedTypeDeclarations:
+          - { UTTypeIdentifier: com.apple.ips, UTTypeDescription: iPhone crash file, UTTypeConformsTo: [public.data], UTTypeTagSpecification: { public.filename-extension: [ips] } }
+          - { UTTypeIdentifier: com.apple.xip-archive, UTTypeDescription: Xcode download, UTTypeConformsTo: [public.data], UTTypeTagSpecification: { public.filename-extension: [xip] } }
+        CFBundleDocumentTypes:
+          - { CFBundleTypeName: Crash file, CFBundleTypeRole: Viewer, LSHandlerRank: Alternate, LSItemContentTypes: [com.apple.ips] }
+          - { CFBundleTypeName: Xcode download, CFBundleTypeRole: Viewer, LSHandlerRank: Alternate, LSItemContentTypes: [com.apple.xip-archive] }
+          - { CFBundleTypeName: Project, CFBundleTypeRole: Editor, LSHandlerRank: Alternate, LSItemContentTypes: [public.zip-archive, public.folder] }
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.xphone.HelloXphone
-      GENERATE_INFOPLIST_FILE: YES
-      INFOPLIST_KEY_UILaunchScreen_Generation: YES
-      MARKETING_VERSION: "0.1"
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      TARGETED_DEVICE_FAMILY: "1,2"
+      MARKETING_VERSION: "1.0"
       CURRENT_PROJECT_VERSION: "1"
       SWIFT_VERSION: "5.0"
-      ENABLE_BITCODE: NO

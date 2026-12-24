@@ -1,0 +1,163 @@
+import Foundation
+import Security
+import UIKit
+import XphoneCore
+
+/// Keeps the GitHub token in the iPhone's keychain, never in a file.
+enum Keychain {
+    private static let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "Xphone", kSecAttrAccount as String: "GitHub",
+    ]
+
+    static func read() -> String? {
+        var result: CFTypeRef?
+        let search = query.merging([kSecReturnData as String: true]) { $1 }
+        guard SecItemCopyMatching(search as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func save(_ token: String?) throws {
+        SecItemDelete(query as CFDictionary)
+        guard let token, !token.isEmpty else { return }
+        let item = query.merging([kSecValueData as String: Data(token.utf8),
+                                  kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]) { $1 }
+        let status = SecItemAdd(item as CFDictionary, nil)
+        guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+    }
+}
+
+enum Live {
+    private static let session = URLSession(configuration: .ephemeral)
+
+    static let http: HTTP = { request in
+        let (data, response) = try await session.data(for: request)
+        guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, response)
+    }
+
+    @MainActor static var versions: Report.Versions {
+        var system = utsname()
+        uname(&system)
+        let model = withUnsafeBytes(of: &system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        return .init(device: "iOS \(UIDevice.current.systemVersion), \(model), Xphone \(app)")
+    }
+
+    /// A square picture without transparency, as app icons must be.
+    static func squarePNG(_ image: UIImage, _ side: Int) -> Data? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let size = CGSize(width: side, height: side)
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
+
+/// Lets a button stop work that is running on another thread.
+final class StopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
+}
+
+/// The compiler and the SDK. The compiler can do only one thing at a time, so all its work waits in one line.
+final class CompilerService: @unchecked Sendable {
+    static let shared = CompilerService()
+
+    /// Kept by iOS between app updates, unlike the caches folder.
+    private static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private static let stageFile = support.appendingPathComponent("stage.txt")
+    let store = SDKStore(root: support.appendingPathComponent("SDK"),
+                         swiftResources: Bundle.main.bundleURL.appendingPathComponent("swift"))
+    private let queue = DispatchQueue(label: "compiler", qos: .userInitiated)
+    private var loaded: EmbeddedCompiler?
+
+    private func compiler() throws -> EmbeddedCompiler {
+        if let loaded { return loaded }
+        guard let frameworks = Bundle.main.privateFrameworksURL else { throw BuildError.engineMissing("Frameworks") }
+        let new = try EmbeddedCompiler(engine: frameworks.appendingPathComponent("libXToolCompilerEngine.dylib"))
+        loaded = new
+        return new
+    }
+
+    private func run<T>(_ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                let result = Result { try work() }
+                Self.note(nil)
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    // MARK: Crashes
+
+    /// A serious compiler error closes the whole app, because the compiler runs inside it. This note says what was going on.
+    private static func note(_ stage: String?) {
+        guard let stage else { try? FileManager.default.removeItem(at: stageFile); return }
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try? Data(stage.utf8).write(to: stageFile)
+    }
+
+    /// What Xphone was doing if it closed in the middle of something. Can be asked once.
+    static func takeUnfinishedStage() -> String? {
+        defer { note(nil) }
+        return try? String(contentsOf: stageFile, encoding: .utf8)
+    }
+
+    // MARK: Work
+
+    func importXcode(_ file: URL, stop: StopFlag, progress: @escaping (Double) -> Void) async throws {
+        try await run {
+            let isScoped = file.startAccessingSecurityScopedResource()
+            defer { if isScoped { file.stopAccessingSecurityScopedResource() } }
+            Self.note("Copying the iOS SDK out of Xcode")
+            try FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
+            try self.store.importXcode(file, isCancelled: { stop.isSet }, progress: progress)
+            // It can be downloaded again, so it doesn't belong in backups.
+            var folder = Self.support.appendingPathComponent("SDK"), values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+        }
+    }
+
+    func prepare(progress: @escaping (String) -> Void) async throws {
+        try await run {
+            try self.store.prepare(with: self.compiler()) { step in
+                Self.note(step)
+                progress(step)
+            }
+        }
+    }
+
+    func removeSDK() async throws { try await run { try self.store.remove() } }
+
+    func build(_ folder: URL, name: String, keepsLog: Bool, stop: StopFlag,
+               progress: @escaping (String) -> Void) async throws -> (Builder.Output, [String]) {
+        try await run {
+            var project = try Project.read(folder)
+            project.keepsLog = keepsLog
+            let work = FileManager.default.temporaryDirectory.appendingPathComponent("Build/" + name)
+            let builder = Builder(compiler: try self.compiler(), layout: try self.store.layout()) { file, side in
+                UIImage(contentsOfFile: file.path).flatMap { Live.squarePNG($0, side) }
+            }
+            let output = try builder.build(project, in: work, isCancelled: { stop.isSet }) { step in
+                Self.note("\(step) (\(name))")
+                progress(step)
+            }
+            return (output, project.warnings)
+        }
+    }
+
+    func clean() async throws {
+        try await run {
+            let work = FileManager.default.temporaryDirectory.appendingPathComponent("Build")
+            if FileManager.default.fileExists(atPath: work.path) { try FileManager.default.removeItem(at: work) }
+        }
+    }
+}

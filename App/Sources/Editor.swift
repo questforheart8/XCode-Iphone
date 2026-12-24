@@ -1,0 +1,461 @@
+import SwiftUI
+import UIKit
+import XphoneCore
+
+/// One open text file. Saves itself a moment after each change.
+@MainActor
+final class EditorDocument: ObservableObject {
+    static let saveAll = Notification.Name("XphoneSaveAll"), reloadAll = Notification.Name("XphoneReloadAll")
+
+    let url: URL
+    @Published private(set) var problem: String?
+    /// Goes up when the text changed outside the editor, so the view must take it over.
+    @Published private(set) var version = 0
+    private(set) var text = ""
+    private let scope: FileScope
+    private var saved = "", saving: Task<Void, Never>?, observers: [NSObjectProtocol] = []
+
+    init(_ url: URL, in project: URL) {
+        (self.url, scope) = (url, FileScope(project))
+        load()
+        let work: [(Notification.Name, @MainActor (EditorDocument) -> Void)] = [
+            (Self.saveAll, { $0.save() }), (Self.reloadAll, { $0.load() }),
+            (UIApplication.willResignActiveNotification, { $0.save() }), (UIApplication.didBecomeActiveNotification, { $0.load() }),
+        ]
+        for (name, work) in work {
+            // Sent and received on the main thread, so a save is finished before a build starts.
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { work(self) } }
+            })
+        }
+    }
+
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+
+    /// Takes over changes made elsewhere, for example by a pull, unless there is unsaved text here.
+    func load() {
+        guard text == saved else { return }
+        do {
+            let new = try scope.text(of: url)
+            guard new != text || version == 0 else { return }
+            (text, saved, problem) = (new, new, nil)
+            version += 1
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    func change(to new: String) {
+        text = new
+        saving?.cancel()
+        saving = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            if !Task.isCancelled { self?.save() }
+        }
+    }
+
+    func save() {
+        saving?.cancel()
+        guard text != saved else { return }
+        do {
+            // A file that was deleted or moved meanwhile must not come back.
+            guard FileManager.default.fileExists(atPath: url.path) else { throw FileScope.ScopeError.missing(scope.relative(url)) }
+            try scope.write(text, to: url)
+            (saved, problem) = (text, nil)
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+}
+
+struct EditorView: View {
+    @StateObject private var document: EditorDocument
+    @ObservedObject var workspace: Workspace
+    @AppStorage("fontSize") private var fontSize = 13.0
+    @State private var jump: Jump?
+    private let url: URL
+
+    struct Jump: Equatable { let line: Int, id: UUID }
+
+    init(_ url: URL, workspace: Workspace, line: Int? = nil) {
+        self.url = url
+        self.workspace = workspace
+        _document = StateObject(wrappedValue: EditorDocument(url, in: workspace.folder))
+        _jump = State(initialValue: line.map { Jump(line: $0, id: UUID()) })
+    }
+
+    private var issues: [Int: Diagnostic] {
+        let path = url.resolvingSymlinksInPath().path
+        let mine = workspace.issues.filter { $0.severity != .note && URL(fileURLWithPath: $0.file).resolvingSymlinksInPath().path == path }
+        return Dictionary(mine.map { ($0.line, $0) }) { first, second in first.severity == .error ? first : second }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let problem = document.problem {
+                Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).padding(8).frame(maxWidth: .infinity).background(.yellow.opacity(0.3))
+            }
+            CodeEditor(document: document, version: document.version, fontSize: fontSize, issues: issues, completion: workspace.completion, jump: jump)
+                .ignoresSafeArea(.container, edges: .bottom)
+        }
+        .navigationTitle(url.lastPathComponent)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Menu {
+                    let places = outline
+                    if places.isEmpty { Text("Nothing to jump to") }
+                    ForEach(places, id: \.line) { place in
+                        Button(place.text) { jump = Jump(line: place.line, id: UUID()) }
+                    }
+                } label: { Label("Outline", systemImage: "list.bullet.indent") }
+                Button { NotificationCenter.default.post(name: CodeTextView.find, object: nil) } label: { Label("Find", systemImage: "magnifyingglass") }
+                BuildButton(workspace: workspace)
+            }
+        }
+        .onDisappear { document.save() }
+        .task { await workspace.loadCompletion() }
+    }
+
+    /// Types, functions and `MARK` comments, with their lines.
+    private var outline: [(line: Int, text: String)] {
+        let pattern = #"^\s*(?:// MARK:.*|(?:@\w+\s+|[a-z]+(?:\(set\))?\s+)*(?:class|struct|enum|protocol|extension|actor|func|init)\b.*)"#
+        return document.text.components(separatedBy: "\n").enumerated().compactMap { index, line in
+            guard line.range(of: pattern, options: .regularExpression) != nil else { return nil }
+            return (index + 1, String(line.replacingOccurrences(of: "{", with: "").trimmingCharacters(in: .whitespaces).prefix(60)))
+        }
+    }
+}
+
+struct BuildButton: View {
+    @ObservedObject var workspace: Workspace
+    var body: some View {
+        if workspace.isBuilding {
+            Button(action: workspace.stopBuild) { Label("Stop", systemImage: "stop.fill") }
+        } else {
+            Button(action: workspace.startBuild) { Label("Build", systemImage: "hammer.fill") }.keyboardShortcut("b")
+        }
+    }
+}
+
+struct CodeEditor: UIViewRepresentable {
+    let document: EditorDocument, version: Int, fontSize: Double, issues: [Int: Diagnostic], completion: CompletionIndex, jump: EditorView.Jump?
+
+    func makeUIView(context: Context) -> CodeTextView {
+        let view = CodeTextView(fileExtension: document.url.pathExtension)
+        view.onChange = { [weak document] in document?.change(to: $0) }
+        return view
+    }
+
+    func updateUIView(_ view: CodeTextView, context: Context) {
+        view.fontSize = fontSize
+        view.completion = completion
+        view.issues = issues
+        if context.coordinator.version != version {
+            context.coordinator.version = version
+            view.replaceText(document.text)
+        }
+        if let jump, context.coordinator.jump != jump {
+            context.coordinator.jump = jump
+            // The view has no size yet the first time.
+            DispatchQueue.main.async { view.show(line: jump.line) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator { var version = -1, jump: EditorView.Jump? }
+}
+
+/// A text view with line numbers, colours, issue marks and a row of keys above the keyboard.
+final class CodeTextView: UITextView, UITextViewDelegate {
+    static let find = Notification.Name("XphoneFind")
+
+    var onChange: (String) -> Void = { _ in }
+    var completion = CompletionIndex()
+    var fontSize = 0.0 { didSet { if fontSize != oldValue { applyFont() } } }
+    var issues: [Int: Diagnostic] = [:] { didSet { if issues != oldValue { gutter.setNeedsDisplay() } } }
+
+    private let fileExtension: String
+    private let gutter = Gutter()
+    private let suggestions = UIStackView()
+    private var lineStarts = [0]
+    private var coloring: DispatchWorkItem?
+    private var codeFont: UIFont { .monospacedSystemFont(ofSize: fontSize, weight: .regular) }
+
+    init(fileExtension: String) {
+        self.fileExtension = fileExtension
+        // The older text system, because the line numbers need to know where each line is.
+        let storage = NSTextStorage(), manager = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        manager.allowsNonContiguousLayout = true
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        super.init(frame: .zero, textContainer: container)
+
+        delegate = self
+        autocorrectionType = .no
+        autocapitalizationType = .none
+        spellCheckingType = .no
+        smartQuotesType = .no
+        smartDashesType = .no
+        smartInsertDeleteType = .no
+        keyboardDismissMode = .interactive
+        alwaysBounceVertical = true
+        isFindInteractionEnabled = true
+        backgroundColor = .systemBackground
+        gutter.editor = self
+        gutter.backgroundColor = .secondarySystemBackground
+        gutter.contentMode = .redraw
+        gutter.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapGutter)))
+        addSubview(gutter)
+        inputAccessoryView = makeKeys()
+        NotificationCenter.default.addObserver(self, selector: #selector(openFind), name: Self.find, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    @objc private func openFind() { if window != nil { findInteraction?.presentFindNavigator(showingReplace: true) } }
+
+    // MARK: Text
+
+    func replaceText(_ new: String) {
+        let place = selectedRange
+        text = new
+        undoManager?.removeAllActions()
+        selectedRange = NSRange(location: min(place.location, (new as NSString).length), length: 0)
+        textWasChanged()
+        color()
+    }
+
+    private func applyFont() {
+        font = codeFont
+        typingAttributes = [.font: codeFont, .foregroundColor: UIColor.label]
+        layoutGutter()
+        color()
+    }
+
+    private func textWasChanged() {
+        let content = text as NSString
+        var starts = [0], place = 0
+        while place < content.length {
+            let end = NSMaxRange(content.range(of: "\n", range: NSRange(location: place, length: content.length - place)))
+            guard end > place, end <= content.length else { break }
+            starts.append(end)
+            place = end
+        }
+        lineStarts = starts
+        layoutGutter()
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        textWasChanged()
+        onChange(text)
+        coloring?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.color() }
+        coloring = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        updateSuggestions()
+    }
+
+    func textViewDidChangeSelection(_ textView: UITextView) { updateSuggestions() }
+
+    /// Keeps the indentation on a new line, adds a step after `{`, and takes one away for `}`.
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText new: String) -> Bool {
+        let content = text as NSString
+        let line = content.lineRange(for: NSRange(location: range.location, length: 0))
+        let before = content.substring(with: NSRange(location: line.location, length: range.location - line.location))
+        if new == "\n" {
+            var indent = String(before.prefix { $0 == " " || $0 == "\t" })
+            if let last = before.trimmingCharacters(in: .whitespaces).last, "{([".contains(last) { indent += "    " }
+            guard !indent.isEmpty else { return true }
+            insertText("\n" + indent)
+            return false
+        }
+        if new == "}", range.length == 0, before.hasSuffix("    "), before.allSatisfy({ $0 == " " }),
+           let start = position(from: beginningOfDocument, offset: range.location - 4), let end = position(from: start, offset: 4),
+           let step = textRange(from: start, to: end) {
+            replace(step, withText: "}")
+            textViewDidChange(self)
+            return false
+        }
+        return true
+    }
+
+    // MARK: Colours
+
+    private func color() {
+        // Very large files stay plain, because colouring them would make typing slow.
+        guard textStorage.length > 0, textStorage.length < 400_000 else { return }
+        let all = NSRange(location: 0, length: textStorage.length)
+        textStorage.beginEditing()
+        textStorage.setAttributes([.font: codeFont, .foregroundColor: UIColor.label], range: all)
+        for part in Highlighter.parts(of: text, fileExtension: fileExtension) {
+            let color: UIColor
+            switch part.kind {
+            case .comment: color = .systemGray
+            case .string: color = .systemRed
+            case .number: color = .systemBlue
+            case .keyword: color = .systemPink
+            case .attribute: color = .systemOrange
+            case .type: color = .systemTeal
+            }
+            textStorage.addAttribute(.foregroundColor, value: color, range: part.range)
+        }
+        textStorage.endEditing()
+    }
+
+    // MARK: Line numbers
+
+    private func layoutGutter() {
+        let digits = max(2, String(lineStarts.count).count)
+        let width = ceil(CGFloat(digits) * fontSize * 0.62) + 12
+        if textContainerInset.left != width { textContainerInset = UIEdgeInsets(top: 8, left: width, bottom: 40, right: 4) }
+        gutter.frame = CGRect(x: contentOffset.x, y: contentOffset.y, width: width, height: bounds.height)
+        gutter.setNeedsDisplay()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layoutGutter()
+        bringSubviewToFront(gutter)
+    }
+
+    /// The line a character is on, counted from 1.
+    private func line(at character: Int) -> Int {
+        var low = 0, high = lineStarts.count
+        while low < high {
+            let middle = (low + high) / 2
+            if lineStarts[middle] <= character { low = middle + 1 } else { high = middle }
+        }
+        return low
+    }
+
+    private func forEachVisibleLine(_ body: (Int, CGRect) -> Void) {
+        let visible = CGRect(x: 0, y: contentOffset.y - textContainerInset.top, width: textContainer.size.width, height: bounds.height)
+        let glyphs = layoutManager.glyphRange(forBoundingRect: visible, in: textContainer)
+        var found: [(Int, CGRect)] = []
+        layoutManager.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, range, _ in
+            let start = self.layoutManager.characterIndexForGlyph(at: range.location), line = self.line(at: start)
+            // A long line continues below. Only its first row gets a number.
+            guard self.lineStarts[line - 1] == start else { return }
+            found.append((line, rect.offsetBy(dx: 0, dy: self.textContainerInset.top - self.contentOffset.y)))
+        }
+        found.forEach(body)
+        if layoutManager.extraLineFragmentRect.height > 0 {
+            body(lineStarts.count, layoutManager.extraLineFragmentRect.offsetBy(dx: 0, dy: textContainerInset.top - contentOffset.y))
+        }
+    }
+
+    fileprivate func drawGutter() {
+        let font = UIFont.monospacedDigitSystemFont(ofSize: fontSize * 0.8, weight: .regular)
+        forEachVisibleLine { line, rect in
+            let issue = issues[line]
+            if let issue {
+                (issue.severity == .error ? UIColor.systemRed : .systemYellow).setFill()
+                UIBezierPath(roundedRect: CGRect(x: 1, y: rect.minY + 1, width: gutter.bounds.width - 2, height: rect.height - 2), cornerRadius: 4).fill()
+            }
+            let color: UIColor = issue == nil ? .secondaryLabel : issue?.severity == .error ? .white : .black
+            let label = NSAttributedString(string: "\(line)", attributes: [.font: font, .foregroundColor: color]), size = label.size()
+            label.draw(at: CGPoint(x: gutter.bounds.width - size.width - 6, y: rect.midY - size.height / 2))
+        }
+    }
+
+    /// Shows the compiler's message for the tapped line.
+    @objc private func tapGutter(_ tap: UITapGestureRecognizer) {
+        let height = tap.location(in: gutter).y
+        var found: Diagnostic?
+        forEachVisibleLine { line, rect in if rect.minY <= height, height < rect.maxY { found = issues[line] } }
+        guard let found, var top = window?.rootViewController else { return }
+        while let next = top.presentedViewController { top = next }
+        let alert = UIAlertController(title: found.severity == .error ? "Error" : "Warning", message: found.message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        top.present(alert, animated: true)
+    }
+
+    func show(line: Int) {
+        let index = min(max(line, 1), lineStarts.count) - 1, start = lineStarts[index]
+        let end = index + 1 < lineStarts.count ? lineStarts[index + 1] - 1 : (text as NSString).length
+        selectedRange = NSRange(location: start, length: 0)
+        layoutManager.ensureLayout(forCharacterRange: NSRange(location: 0, length: end))
+        let rect = layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: max(0, min(start, textStorage.length - 1))), effectiveRange: nil)
+        let highest = max(0, contentSize.height - bounds.height)
+        setContentOffset(CGPoint(x: 0, y: min(max(0, rect.midY - bounds.height / 3), highest)), animated: false)
+        layoutGutter()
+    }
+
+    // MARK: Keys above the keyboard
+
+    private func button(_ title: String?, _ image: String?, _ action: @escaping () -> Void) -> UIButton {
+        var look = UIButton.Configuration.gray()
+        look.title = title
+        look.image = image.flatMap { UIImage(systemName: $0) }
+        look.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        look.baseForegroundColor = .label
+        return UIButton(configuration: look, primaryAction: UIAction(title: title ?? "", image: look.image) { _ in action() })
+    }
+
+    private func makeKeys() -> UIView {
+        let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 44), inputViewStyle: .keyboard)
+        let scroll = UIScrollView(), row = UIStackView()
+        scroll.showsHorizontalScrollIndicator = false
+        row.spacing = 6
+        suggestions.spacing = 6
+        row.addArrangedSubview(suggestions)
+        row.addArrangedSubview(button(nil, "arrow.right.to.line") { [weak self] in self?.insertText("    ") })
+        for key in ["{", "}", "(", ")", "[", "]", "\"", "=", ".", ":", "->", "\\", "/", "<", ">", "&", "|", "!", "?", "_", "@", "#", "$"] {
+            row.addArrangedSubview(button(key, nil) { [weak self] in self?.insertText(key) })
+        }
+        let fixed = UIStackView(arrangedSubviews: [
+            button(nil, "arrow.uturn.backward") { [weak self] in self?.undoManager?.undo() },
+            button(nil, "arrow.uturn.forward") { [weak self] in self?.undoManager?.redo() },
+            button(nil, "keyboard.chevron.compact.down") { [weak self] in self?.resignFirstResponder() },
+        ])
+        fixed.spacing = 6
+        for view in [scroll, row, fixed] { view.translatesAutoresizingMaskIntoConstraints = false }
+        scroll.addSubview(row)
+        bar.addSubview(scroll)
+        bar.addSubview(fixed)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 6), scroll.topAnchor.constraint(equalTo: bar.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bar.bottomAnchor), scroll.trailingAnchor.constraint(equalTo: fixed.leadingAnchor, constant: -6),
+            fixed.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -6), fixed.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor), row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor), row.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            row.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+        ])
+        row.alignment = .center
+        suggestions.alignment = .center
+        fixed.setContentHuggingPriority(.required, for: .horizontal)
+        fixed.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return bar
+    }
+
+    /// The part of a word in front of the cursor.
+    private var typedWord: String {
+        guard selectedRange.length == 0 else { return "" }
+        let before = (text as NSString).substring(with: NSRange(location: max(0, selectedRange.location - 60), length: min(60, selectedRange.location)))
+        return String(before.reversed().prefix { $0.isLetter || $0.isNumber || $0 == "_" }.reversed())
+    }
+
+    private func updateSuggestions() {
+        suggestions.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard isFirstResponder, Highlighter.canColor(fileExtension) else { return }
+        let typed = typedWord
+        for name in completion.suggestions(for: typed, limit: 8) {
+            let key = button(name, nil) { [weak self] in
+                guard let self, let end = self.selectedTextRange?.start, let start = self.position(from: end, offset: -typed.count),
+                      let range = self.textRange(from: start, to: end) else { return }
+                self.replace(range, withText: name)
+                self.textViewDidChange(self)
+            }
+            key.configuration?.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.2)
+            suggestions.addArrangedSubview(key)
+        }
+    }
+
+    private final class Gutter: UIView {
+        weak var editor: CodeTextView?
+        override func draw(_ rect: CGRect) { editor?.drawGutter() }
+    }
+}

@@ -1,0 +1,261 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import XphoneCore
+
+/// What the whole app shares: the projects, the SDK, the GitHub token, and things to show on top of any screen.
+@MainActor
+final class AppModel: ObservableObject {
+    struct Notice: Identifiable { let id = UUID(), title: String, text: String }
+    struct Export: Identifiable { let id = UUID(), file: URL }
+    struct Work { var text: String, part: Double? }
+
+    /// The folder that the Files app shows as "Xphone". Every folder in it is a project.
+    static let projectsFolder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+
+    @Published private(set) var projects: [URL] = []
+    @Published private(set) var sdk = SDKStore.Status.missing
+    @Published private(set) var sdkWork: Work?
+    @Published private(set) var hasToken = false
+    @Published var notice: Notice?
+    @Published var sharing: Export?
+    @Published var report: ReportRequest?
+    /// The open project. An editor or a folder on top of it doesn't count as leaving it.
+    @Published var path: [URL] = [] {
+        didSet { if path.isEmpty { workspaces.values.forEach { $0.stopFollowing() } } }
+    }
+
+    private(set) var token: String?
+    private var workspaces: [String: Workspace] = [:]
+    private var stop: StopFlag?
+    private(set) lazy var terminal = TerminalModel(host: self)
+
+    init() {
+        token = Keychain.read()
+        hasToken = token?.isEmpty == false
+        sdk = CompilerService.shared.store.status
+        reload()
+        if let stage = CompilerService.takeUnfinishedStage() {
+            notice = Notice(title: "Xphone closed unexpectedly", text: "It was busy with: \(stage). The compiler may have crashed, or the iPhone ran out of memory. Close other apps and try again.")
+        }
+    }
+
+    func show(_ error: Error, title: String = "That didn't work") {
+        guard !(error is CancellationError) else { return }
+        notice = Notice(title: title, text: error.localizedDescription)
+    }
+
+    /// Runs something that can fail, and shows the problem if it does.
+    func attempt(_ work: () throws -> Void) {
+        do { try work() } catch { show(error) }
+    }
+
+    // MARK: Projects
+
+    func reload() {
+        let scope = FileScope(Self.projectsFolder)
+        projects = ((try? scope.children(of: scope.root)) ?? []).filter { scope.isFolder($0) }
+    }
+
+    func workspace(for folder: URL) -> Workspace {
+        let key = folder.standardizedFileURL.resolvingSymlinksInPath().path
+        if let known = workspaces[key] { return known }
+        let new = Workspace(folder: folder, app: self)
+        workspaces[key] = new
+        return new
+    }
+
+    /// A folder name that isn't taken.
+    private func place(for name: String) -> URL {
+        var target = Self.projectsFolder.appendingPathComponent(name), number = 2
+        while FileManager.default.fileExists(atPath: target.path) {
+            target = Self.projectsFolder.appendingPathComponent("\(name) \(number)")
+            number += 1
+        }
+        return target
+    }
+
+    /// Brings in a project folder or a zip. The original stays where it is.
+    func importProject(_ source: URL) {
+        attempt {
+            let isScoped = source.startAccessingSecurityScopedResource()
+            defer { if isScoped { source.stopAccessingSecurityScopedResource() } }
+            let fm = FileManager.default
+            if source.pathExtension.lowercased() == "zip" {
+                let staging = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? fm.removeItem(at: staging) }
+                let unpacked = try Unzip.unpack(source, to: staging)
+                let name = unpacked == staging ? source.deletingPathExtension().lastPathComponent : unpacked.lastPathComponent
+                try fm.moveItem(at: unpacked, to: place(for: name))
+            } else {
+                try fm.copyItem(at: source, to: place(for: source.lastPathComponent))
+            }
+            reload()
+        }
+    }
+
+    func delete(_ project: URL) {
+        attempt {
+            try FileManager.default.removeItem(at: project)
+            workspaces[project.standardizedFileURL.resolvingSymlinksInPath().path] = nil
+            reload()
+        }
+    }
+
+    func gitHub(at folder: URL) -> GitHubSync { GitHubSync(folder: folder, token: token, http: Live.http) }
+
+    func clone(_ repository: String) async throws -> URL {
+        let name = repository.split(separator: "/").last.map { $0.replacingOccurrences(of: ".git", with: "") } ?? "Project"
+        let folder = place(for: name), fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        do {
+            let sync = gitHub(at: folder)
+            try await sync.connect(to: repository)
+            try await sync.pull()
+        } catch {
+            try? fm.removeItem(at: folder)
+            throw error
+        }
+        reload()
+        return folder
+    }
+
+    func save(token new: String) {
+        attempt {
+            let clean = new.trimmingCharacters(in: .whitespacesAndNewlines)
+            try Keychain.save(clean)
+            token = clean
+            hasToken = !clean.isEmpty
+        }
+    }
+
+    // MARK: SDK
+
+    func importXcode(_ file: URL) {
+        guard sdkWork == nil else { return }
+        let stop = StopFlag()
+        self.stop = stop
+        sdkWork = Work(text: "Copying the iOS SDK", part: 0)
+        Task {
+            await awake {
+                do {
+                    try await CompilerService.shared.importXcode(file, stop: stop) { part in
+                        Task { @MainActor in if self.sdkWork?.part != nil { self.sdkWork?.part = part } }
+                    }
+                } catch {
+                    self.show(error, title: "The SDK wasn't imported")
+                }
+            }
+            finishSDKWork()
+            if sdk == .needsPreparing { prepareSDK() }
+        }
+    }
+
+    func prepareSDK() {
+        guard sdkWork == nil else { return }
+        sdkWork = Work(text: "Preparing", part: nil)
+        Task {
+            await awake {
+                do {
+                    try await CompilerService.shared.prepare { step in
+                        Task { @MainActor in if self.sdkWork != nil { self.sdkWork?.text = step } }
+                    }
+                } catch {
+                    self.show(error, title: "The SDK couldn't be prepared")
+                }
+            }
+            finishSDKWork()
+        }
+    }
+
+    func stopImport() { stop?.set() }
+
+    func removeSDK() {
+        Task {
+            do { try await CompilerService.shared.removeSDK() } catch { show(error) }
+            finishSDKWork()
+        }
+    }
+
+    private func finishSDKWork() {
+        sdkWork = nil
+        stop = nil
+        sdk = CompilerService.shared.store.status
+    }
+
+    /// Keeps the screen on during long work, and asks iOS for a little extra time if the person leaves the app.
+    func awake<T>(_ work: () async throws -> T) async rethrows -> T {
+        UIApplication.shared.isIdleTimerDisabled = true
+        var task = UIBackgroundTaskIdentifier.invalid
+        task = UIApplication.shared.beginBackgroundTask {
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        defer {
+            UIApplication.shared.isIdleTimerDisabled = false
+            if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+        }
+        return try await work()
+    }
+
+    // MARK: Files from other apps
+
+    func receive(_ file: URL) {
+        switch file.pathExtension.lowercased() {
+        case "xip": importXcode(file)
+        case "ips": readCrash(file)
+        default: importProject(file)
+        }
+    }
+
+    /// Reads a crash file, and offers it as a report for the project it belongs to.
+    func readCrash(_ file: URL, for chosen: Workspace? = nil) {
+        attempt {
+            let isScoped = file.startAccessingSecurityScopedResource()
+            defer { if isScoped { file.stopAccessingSecurityScopedResource() } }
+            let crash = try CrashReport(Data(contentsOf: file))
+            let match = chosen ?? projects.first { (try? Project.read($0))?.bundleIdentifier == crash.bundleIdentifier }.map(workspace)
+            guard let workspace = match else {
+                throw FileScope.ScopeError.missing("A project with the bundle ID \(crash.bundleIdentifier)")
+            }
+            report = ReportRequest(.crash(crash, log: "", source: try? workspace.sync.reportSource(), versions: Live.versions, project: workspace.folder), workspace)
+        }
+    }
+}
+
+/// A report waiting for the person to read it and send it, or not.
+final class ReportRequest: Identifiable {
+    let report: Report, workspace: Workspace
+    private var answer: ((Bool) -> Void)?
+
+    init(_ report: Report, _ workspace: Workspace, answer: ((Bool) -> Void)? = nil) {
+        (self.report, self.workspace, self.answer) = (report, workspace, answer)
+    }
+
+    /// Only the first answer counts, because closing the sheet also answers.
+    func finish(_ wasSent: Bool) {
+        answer?(wasSent)
+        answer = nil
+    }
+}
+
+extension AppModel: TerminalHost {
+    func build(_ folder: URL, print: @escaping @Sendable (String) -> Void) async throws -> URL {
+        try await workspace(for: folder).build(print: print)
+    }
+    func clean() async throws { try await CompilerService.shared.clean() }
+    func export(_ file: URL) async throws { sharing = Export(file: file) }
+    func open(_ url: URL) async throws {
+        if url.isFileURL { sharing = Export(file: url) } else { await UIApplication.shared.open(url) }
+    }
+    func sendReport(of project: URL) async throws -> Bool {
+        let workspace = workspace(for: project)
+        let report = try workspace.buildReport()
+        return await withCheckedContinuation { continuation in
+            self.report = ReportRequest(report, workspace) { continuation.resume(returning: $0) }
+        }
+    }
+    func gitHub(for folder: URL) async -> GitHubSync {
+        defer { reload() }
+        return gitHub(at: folder)
+    }
+}
