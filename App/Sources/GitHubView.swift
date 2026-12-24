@@ -95,9 +95,9 @@ struct GitHubView: View {
         } header: { Text(hasNews ? "From GitHub: new code is waiting" : "From GitHub") } footer: { Text("By itself works while this project is open, and only when you have no unsent changes.") }
         Section("Your changes") {
             if changes.isEmpty { Text("None").foregroundStyle(.secondary) } else {
-                ForEach(changes.added, id: \.self) { Label($0, systemImage: "plus.circle").font(.footnote) }
-                ForEach(changes.changed, id: \.self) { Label($0, systemImage: "pencil.circle").font(.footnote) }
-                ForEach(changes.deleted, id: \.self) { Label($0, systemImage: "minus.circle").font(.footnote) }
+                ForEach(changes.added, id: \.self) { row($0, "plus.circle") }
+                ForEach(changes.changed, id: \.self) { row($0, "pencil.circle") }
+                ForEach(changes.deleted, id: \.self) { row($0, "minus.circle") }
                 TextField("What changed", text: $message)
                 Button { let text = message; run("Sending") { try await sync.push(message: text); message = "" } } label: { Label("Send to GitHub", systemImage: "arrow.up.circle") }
                     .disabled(message.isEmpty || !app.hasToken)
@@ -108,6 +108,12 @@ struct GitHubView: View {
             Button(action: askClaude) { Label("Open Claude Code", systemImage: "sparkles") }
             Button(action: workspace.askToReport) { Label("Send the last build's report", systemImage: "paperplane") }.disabled(!workspace.canReport)
         } header: { Text("Claude") } footer: { Text("Ask Claude Code to work on this repository and branch. When it pushes, get the code here.") }
+    }
+
+    private func row(_ path: String, _ picture: String) -> some View {
+        NavigationLink { ChangeView(workspace: workspace, path: path, isNew: changes.added.contains(path)) } label: {
+            Label(path, systemImage: picture).font(.footnote)
+        }
     }
 
     private var stamp: String {
@@ -157,6 +163,77 @@ struct GitHubView: View {
         let request = "Work on the iOS app in \(repository ?? ""), branch \(branch). Xphone builds it on an iPhone with Swift 6.3.2 and the iOS 26.5 SDK. "
             + "Swift macros other than @Observable, @Entry and #Preview don't work there, and neither do storyboards and build scripts. Push your changes to that branch. My task: "
         UIApplication.shared.open(GitHubSync.claudePage(for: request))
+    }
+}
+
+/// The changed lines of one file, and a way to undo them.
+struct ChangeView: View {
+    let workspace: Workspace, path: String, isNew: Bool
+    @EnvironmentObject private var app: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var difference: TextDiff?
+    @State private var note: String?
+    @State private var isLoading = true
+    @State private var isAsking = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                if isLoading { ProgressView().frame(maxWidth: .infinity).padding() }
+                if let note { Text(note).foregroundStyle(.secondary).padding(.horizontal) }
+                if let difference {
+                    Text("\(difference.added) added, \(difference.removed) removed").font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+                    LazyVStack(alignment: .leading, spacing: 0) { ForEach(difference.lines) { line($0) } }
+                }
+            }
+            .padding(.vertical, 8)
+        }
+        .navigationTitle((path as NSString).lastPathComponent)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) { Button("Undo", role: .destructive) { isAsking = true }.disabled(isLoading) }
+        }
+        .confirmationDialog(isNew ? "Delete this new file?" : "Undo your changes to this file?", isPresented: $isAsking, titleVisibility: .visible) {
+            Button(isNew ? "Delete the file" : "Undo the changes", role: .destructive, action: undo)
+        } message: { Text(isNew ? "It isn't on GitHub, so it can't be brought back." : "The file goes back to how it was when you last got or sent code. Your changes to it are lost.") }
+        .task { await load() }
+    }
+
+    private func line(_ line: TextDiff.Line) -> some View {
+        let mark = [.added: "+", .removed: "-", .gap: "⋯"][line.kind] ?? " "
+        let color: Color = line.kind == .added ? .green : line.kind == .removed ? .red : .clear
+        return HStack(alignment: .top, spacing: 6) {
+            Text((line.new ?? line.old).map { "\($0)" } ?? "").foregroundStyle(.secondary).frame(width: 36, alignment: .trailing)
+            Text(mark).foregroundStyle(.secondary)
+            Text(line.text.isEmpty ? " " : line.text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .padding(.horizontal, 6)
+        .background(color.opacity(0.18))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel((line.kind == .added ? "Added: " : line.kind == .removed ? "Removed: " : "") + line.text)
+    }
+
+    private func load() async {
+        // Text that is still being typed counts too.
+        NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
+        do {
+            difference = try await workspace.sync.changedLines(path)
+            note = difference == nil ? "This file isn't text, so its changes can't be shown." : difference?.isOnlyInvisible == true ? "Only line ends or invisible characters changed." : nil
+        } catch { note = error.localizedDescription }
+        isLoading = false
+    }
+
+    private func undo() {
+        isLoading = true
+        Task {
+            do {
+                try await workspace.sync.restore(path)
+                NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
+                dismiss()
+            } catch { note = error.localizedDescription }
+            isLoading = false
+        }
     }
 }
 

@@ -30,6 +30,66 @@ final class SyncTests: FolderTestCase {
         await assertThrows(GitHubSync.SyncError.nothingToPush) { try await self.sync.push(message: "Again") }
     }
 
+    func testSeeingAndUndoingChanges() async throws {
+        try await start()
+        try write("App.swift", "one\ntwo\n")
+        try write("new.swift", "n")
+        try write("picture", Data([0, 1]))
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("a/b.txt"))
+        let change = try await sync.changedLines("App.swift"), gone = try await sync.changedLines("a/b.txt"), picture = try await sync.changedLines("picture")
+        XCTAssertEqual(change?.text, "  one\n+ two\n")
+        XCTAssertEqual(gone?.text, "- b\n")
+        XCTAssertNil(picture)
+        for path in ["App.swift", "new.swift", "a/b.txt", "picture"] { try await sync.restore(path) }
+        XCTAssertEqual(text("App.swift"), "one")
+        XCTAssertEqual(text("a/b.txt"), "b")
+        XCTAssertNil(text("new.swift"))
+        XCTAssertTrue(try sync.status().isEmpty)
+        await assertThrows(GitHubSync.SyncError.unchanged("App.swift")) { try await self.sync.restore("App.swift") }
+    }
+
+    /// The project file lists the files, so it goes back with them.
+    func testUndoKeepsTheProjectFileRight() async throws {
+        let project = "{ objects = {\n\t\tP = {isa = PBXProject; mainGroup = G; targets = (T, ); };\n\t\tG = {isa = PBXGroup; children = (\n\t\t\tR,\n\t\t); sourceTree = \"<group>\"; };\n"
+            + "\t\tR = {isa = PBXFileReference; path = A.swift; sourceTree = \"<group>\"; };\n\t\tB = {isa = PBXBuildFile; fileRef = R; };\n"
+            + "\t\tS = {isa = PBXSourcesBuildPhase; files = (\n\t\t\tB,\n\t\t); };\n\t\tT = {isa = PBXNativeTarget; name = App; productType = \"com.apple.product-type.application\"; buildPhases = (S, ); };\n\t}; rootObject = P; }"
+        hub.commit("main", ["App.xcodeproj/project.pbxproj": project, "A.swift": "@main struct A {}", "notes.md": "n"])
+        try await sync.connect(to: "me/app")
+        try await sync.pull()
+        for name in ["A.swift", "notes.md"] {
+            let url = folder.appendingPathComponent(name)
+            try FileManager.default.removeItem(at: url)
+            var editor = try XCTUnwrap(ProjectEditor(folder))
+            try editor.remove(url)
+        }
+        XCTAssertThrowsError(try Project.read(folder))
+        try await sync.restore("A.swift")
+        try await sync.restore("notes.md")
+        XCTAssertEqual(try Project.read(folder).swiftFiles.map(\.lastPathComponent), ["A.swift"])
+        XCTAssertFalse(text("App.xcodeproj/project.pbxproj")!.contains("notes.md"))
+        try write("B.swift", "let b = 1")
+        var editor = try XCTUnwrap(ProjectEditor(folder))
+        try editor.add(folder.appendingPathComponent("B.swift"))
+        try await sync.restore("B.swift")
+        XCTAssertFalse(text("App.xcodeproj/project.pbxproj")!.contains("B.swift"))
+    }
+
+    func testLineChanges() {
+        let old = (1...20).map { "line \($0)" }.joined(separator: "\n") + "\n"
+        let new = old.replacingOccurrences(of: "line 5\n", with: "five\n").replacingOccurrences(of: "line 15\n", with: "") + "end\n"
+        let change = TextDiff(from: old, to: new, around: 1)
+        XCTAssertEqual(change.text, "  line 4\n- line 5\n+ five\n  line 6\n...\n  line 14\n- line 15\n  line 16\n...\n  line 20\n+ end\n")
+        XCTAssertEqual([change.added, change.removed], [2, 2])
+        XCTAssertEqual(change.lines.first { $0.text == "line 16" }?.old, 16)
+        XCTAssertEqual(change.lines.first { $0.text == "line 16" }?.new, 15)
+        XCTAssertTrue(TextDiff(from: "a", to: "a\n").isOnlyInvisible)
+        XCTAssertEqual(TextDiff(from: "a\r\nb", to: "a\r\nc").removed, 1)
+        XCTAssertTrue(TextDiff(from: "", to: "").lines.isEmpty)
+        // Texts that share nothing must not take long.
+        let long = { (name: String) in (0..<20_000).map { name + "\($0)" }.joined(separator: "\n") }
+        XCTAssertEqual(TextDiff(from: long("a"), to: long("b")).added, 20_000)
+    }
+
     func testBothSidesChanged() async throws {
         try await start()
         try write("App.swift", "mine")

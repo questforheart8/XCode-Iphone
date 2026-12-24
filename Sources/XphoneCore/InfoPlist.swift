@@ -19,12 +19,8 @@ enum InfoPlist {
             ]
         }
         for (key, value) in project.infoValues { plist[key] = typed(value, for: key) }
-        if let url = project.infoPlist {
-            guard let own = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil)
-                as? [String: Any] else { throw CocoaError(.propertyListReadCorrupt) }
-            plist.merge(own.compactMapValues { fill($0, project) }) { $1 }
-        }
-        // These must match what was built, whatever the project's own Info.plist says.
+        plist.merge(try own(project)) { $1 }
+        // These must match what was built. The project already took its own Info.plist's name and version.
         plist["CFBundleDisplayName"] = project.displayName
         plist["CFBundleShortVersionString"] = project.version
         plist["CFBundleVersion"] = project.buildNumber
@@ -50,6 +46,15 @@ enum InfoPlist {
             ]
         }
         return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    }
+
+    /// The project's own Info.plist, with its variables filled in.
+    static func own(_ project: Project) throws -> [String: Any] {
+        guard let data = try project.infoProperties ?? project.infoPlist.map({ try Data(contentsOf: $0) }) else { return [:] }
+        guard let own = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            throw CocoaError(.propertyListReadCorrupt)
+        }
+        return own.compactMapValues { fill($0, project) }
     }
 
     /// Build settings are all text, but some Info.plist keys need a list or a yes/no value.

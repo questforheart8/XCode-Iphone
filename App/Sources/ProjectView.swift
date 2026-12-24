@@ -337,11 +337,22 @@ struct ProjectSettingsView: View {
     @State private var isImportingCrash = false
     @State private var isImportingLog = false
 
-    private var hasProjectFile: Bool { (try? Project.xcodeProjectFile(in: workspace.folder)) != nil }
+    @State private var apps: [Project.App] = []
+    @State private var chosen: Project.App?
+    @State private var place = Project.SettingsPlace.none
+
+    private var hasProjectFile: Bool { place == .xcodeProject }
 
     var body: some View {
         Form {
             if let problem { Section { Text(problem).foregroundStyle(.red) } }
+            if apps.count > 1 {
+                Section {
+                    Picker("App to build", selection: .init(get: { chosen }, set: { choose($0) })) {
+                        ForEach(apps) { item in Text(name(of: item)).tag(Project.App?.some(item)) }
+                    }
+                } footer: { Text("This folder has \(apps.count) iPhone apps. The choice stays on this iPhone.") }
+            }
             Section {
                 field("Name", $title)
                 field("Bundle ID", $identifier)
@@ -350,7 +361,8 @@ struct ProjectSettingsView: View {
                 field("Oldest iOS", $system)
                 Button("Save", action: save).disabled(!hasProjectFile || project == nil)
             } footer: {
-                if !hasProjectFile { Text("This folder has no Xcode project, so its settings come from the folder's name.") }
+                if place == .spec { Text("These settings come from project.yml. Change them in that file.") }
+                if place == .none { Text("This folder has no Xcode project, so its settings come from the folder's name.") }
             }
             Section("Icon") {
                 if let icon = project?.icon, let image = UIImage(contentsOfFile: icon.path) {
@@ -395,7 +407,21 @@ struct ProjectSettingsView: View {
         LabeledContent(name) { TextField(name, text: value).multilineTextAlignment(.trailing).autocorrectionDisabled().textInputAutocapitalization(.never).disabled(!hasProjectFile) }
     }
 
+    /// Two project files can both have an app of the same name.
+    private func name(of item: Project.App) -> String {
+        apps.filter { $0.name == item.name }.count > 1 ? "\(item.name) (\(item.file))" : item.name
+    }
+
+    private func choose(_ item: Project.App?) {
+        guard let item else { return }
+        app.attempt { try Project.choose(item, in: workspace.folder) }
+        load()
+    }
+
     private func load() {
+        place = Project.settingsPlace(of: workspace.folder)
+        apps = (try? Project.apps(in: workspace.folder)) ?? []
+        chosen = (try? Project.chosenApp(in: workspace.folder)) ?? nil
         do {
             let new = try Project.read(workspace.folder)
             (project, problem) = (new, nil)

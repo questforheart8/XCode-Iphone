@@ -6,19 +6,21 @@ public struct ProjectEditor {
     private var text: String
     private var project: XcodeProject
 
-    /// Nil if the folder has no Xcode project. Its settings then come from the folder's name.
+    /// Nil if the folder has no Xcode project. Its settings then come from `project.yml` or the folder's name.
     public init?(_ folder: URL) throws {
-        guard let found = try Project.xcodeProjectFile(in: folder) else { return nil }
-        file = found
-        text = try String(contentsOf: found.appendingPathComponent("project.pbxproj"), encoding: .utf8)
-        project = try XcodeProject(found)
+        guard let found = try Project.xcodeProject(in: folder), found.file.pathExtension == "xcodeproj" else { return nil }
+        (file, project) = found
+        text = try String(contentsOf: file.appendingPathComponent("project.pbxproj"), encoding: .utf8)
     }
+
+    /// Where the project file is in the folder.
+    func path(in folder: URL) -> String { FileScope(folder).relative(file.appendingPathComponent("project.pbxproj").resolvingSymlinksInPath()) }
 
     private mutating func save() throws {
         // Never leave a project file that can't be read again.
         _ = try OldPlist.parse(Data(text.utf8))
         try Data(text.utf8).write(to: file.appendingPathComponent("project.pbxproj"), options: .atomic)
-        project = try XcodeProject(file)
+        project = try XcodeProject(file, app: project.targetName)
     }
 
     // MARK: Settings
@@ -40,6 +42,23 @@ public struct ProjectEditor {
             }
         }
         try save()
+        try useSettings(of: ["CFBundleShortVersionString": "MARKETING_VERSION", "CFBundleVersion": "CURRENT_PROJECT_VERSION"]
+            .filter { settings[$0.value] != nil })
+    }
+
+    /// Makes the app's own Info.plist take values from the settings, because a fixed value there would win over them.
+    private func useSettings(of keys: [String: String]) throws {
+        guard let path = project.setting("INFOPLIST_FILE") else { return }
+        let url = file.deletingLastPathComponent().appendingPathComponent(path)
+        guard var info = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let old = info
+        for (key, setting) in keys {
+            if let place = info.range(of: "<key>\(key)</key>\\s*<string>[^<]*</string>", options: .regularExpression) {
+                let value = info.range(of: "<string>[^<]*</string>", options: .regularExpression, range: place)!
+                info.replaceSubrange(value, with: "<string>$(\(setting))</string>")
+            }
+        }
+        if info != old { try Data(info.utf8).write(to: url, options: .atomic) }
     }
 
     // MARK: Files

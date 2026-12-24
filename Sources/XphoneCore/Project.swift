@@ -35,6 +35,8 @@ public struct Project: Equatable, Sendable {
     public var infoPlist: URL?
     /// Info.plist values that newer Xcode projects keep in their build settings.
     public var infoValues: [String: String] = [:]
+    /// A whole Info.plist, for projects that describe it instead of having the file.
+    var infoProperties: Data?
     public var icon: URL?
     /// Pictures and colours by name, for the code that Xphone writes to reach them.
     var imageNames: [String] = []
@@ -82,6 +84,8 @@ public struct Project: Equatable, Sendable {
     private static let notResources: Set<String> = [
         "h", "hpp", "md", "entitlements", "modulemap", "xcconfig", "resolved", "yml", "pch", "xctestplan", "docc",
     ]
+    /// Folders that count as one file.
+    static let bundles: Set<String> = ["xcassets", "xcdatamodeld", "bundle", "icon", "mlpackage"]
     private static let skippedFolders: Set<String> = [".build", "Pods", "Carthage", "DerivedData", "build"]
     private static let skippedSuffixes = [".xcodeproj", ".xcworkspace", ".playground", "Tests"]
 
@@ -90,9 +94,8 @@ public struct Project: Equatable, Sendable {
     public static func read(_ folder: URL, name: String? = nil) throws -> Project {
         let root = folder.standardizedFileURL.resolvingSymlinksInPath()
         var project: Project
-        if let file = try xcodeProjectFile(in: root) {
+        if let (file, xcode) = try xcodeProject(in: root) {
             let base = file.deletingLastPathComponent()
-            let xcode = try XcodeProject(file)
             project = try Project(xcode, root: base)
             var products = xcode.packageProducts, frameworks: Set<String> = []
 
@@ -178,21 +181,75 @@ public struct Project: Equatable, Sendable {
         }
     }
 
-    /// The `.xcodeproj` in this folder, or one level down, as in many downloaded projects.
-    public static func xcodeProjectFile(in folder: URL) throws -> URL? {
+    // MARK: Choosing the app
+
+    /// An app that a folder can build.
+    public struct App: Hashable, Sendable, Identifiable {
+        /// The project file, from the folder.
+        public let file: String
+        public let name: String
+        public var id: String { file + "\n" + name }
+    }
+
+    /// The `.xcodeproj`s in this folder and one level down, as in many downloaded projects.
+    /// A `project.yml` counts where there is none, because XcodeGen makes the `.xcodeproj` from it.
+    private static func projectFiles(in folder: URL) throws -> [URL] {
         let fm = FileManager.default
         func find(_ url: URL) throws -> [URL] {
-            try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            let found = try fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
                 .filter { $0.pathExtension == "xcodeproj" && fm.fileExists(atPath: $0.appendingPathComponent("project.pbxproj").path) }
                 .sorted { $0.path < $1.path }
+            return found.isEmpty ? XcodeGenSpec.fileNames.map(url.appendingPathComponent).filter(isSpec) : found
         }
-        if let here = try find(folder).first { return here }
-        for child in try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey],
-                                                options: [.skipsHiddenFiles]).sorted(by: { $0.path < $1.path })
-        where try isDirectory(child) && !skips(child.lastPathComponent) {
-            if let found = try find(child).first { return found }
+        // Other tools use the same file name.
+        func isSpec(_ file: URL) -> Bool {
+            guard let text = try? String(contentsOf: file, encoding: .utf8) else { return false }
+            return text.range(of: "(?m)^(targets|include):", options: .regularExpression) != nil
         }
-        return nil
+        let inside = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+            .filter { try isDirectory($0) && !skips($0.lastPathComponent) }.sorted { $0.path < $1.path }
+        return try find(folder) + inside.flatMap(find)
+    }
+
+    /// Every iPhone app in the folder's projects. The first one is built if the person chose none.
+    public static func apps(in folder: URL) throws -> [App] {
+        let scope = FileScope(folder)
+        return try projectFiles(in: scope.root).flatMap { file in
+            ((try? XcodeProject.apps(in: file)) ?? []).map { App(file: scope.relative(file), name: $0) }
+        }
+    }
+
+    private static func choiceFile(_ folder: URL) -> URL { folder.appendingPathComponent(".xphone/app") }
+
+    /// The app that builds use now.
+    public static func chosenApp(in folder: URL) throws -> App? {
+        let apps = try apps(in: folder), saved = try? String(contentsOf: choiceFile(folder), encoding: .utf8)
+        return apps.first { $0.id == saved } ?? apps.first
+    }
+
+    public static func choose(_ app: App, in folder: URL) throws {
+        let file = choiceFile(folder)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(app.id.utf8).write(to: file, options: .atomic)
+    }
+
+    /// The chosen app, read from its project file. Nil if the folder has no project file.
+    static func xcodeProject(in folder: URL) throws -> (file: URL, project: XcodeProject)? {
+        let root = FileScope(folder).root
+        if let app = try chosenApp(in: root) {
+            let file = root.appendingPathComponent(app.file)
+            return (file, try XcodeProject(file, app: app.name))
+        }
+        // Reading it says what is wrong with it.
+        return try projectFiles(in: root).first.map { ($0, try XcodeProject($0)) }
+    }
+
+    /// Where the project's settings are written down.
+    public enum SettingsPlace: Sendable { case xcodeProject, spec, none }
+    public static func settingsPlace(of folder: URL) -> SettingsPlace {
+        guard let files = try? projectFiles(in: FileScope(folder).root), let first = files.first else { return .none }
+        let file = (try? chosenApp(in: folder))?.file ?? first.path
+        return file.hasSuffix(".xcodeproj") ? .xcodeProject : .spec
     }
 
     private init(name: String, displayName: String, bundleIdentifier: String, deploymentTarget: String) {
@@ -242,6 +299,18 @@ public struct Project: Equatable, Sendable {
         for source in xcode.sources { try add(file: source, relative: source.lastPathComponent) }
         for resource in xcode.resources { try add(file: resource, relative: Self.relative(resource, to: root)) }
         for folder in xcode.syncedFolders { try add(folder: folder, excluding: xcode.excluded) }
+
+        if let properties = xcode.infoProperties {
+            infoProperties = try PropertyListSerialization.data(fromPropertyList: properties, format: .xml, options: 0)
+            infoPlist = nil
+        }
+        // Values that the app's own Info.plist fixes win over the settings.
+        let own = try InfoPlist.own(self)
+        func text(_ key: String) -> String? { own[key].map { "\($0)" }.flatMap { $0.isEmpty ? nil : $0 } }
+        version = text("CFBundleShortVersionString") ?? version
+        buildNumber = text("CFBundleVersion") ?? buildNumber
+        displayName = infoValues["CFBundleDisplayName"] ?? text("CFBundleDisplayName") ?? displayName
+        if xcode.setting("PRODUCT_BUNDLE_IDENTIFIER") == nil { bundleIdentifier = text("CFBundleIdentifier") ?? bundleIdentifier }
     }
 
     /// The project's own minimum iOS, moved into the range that Xphone can build for.
@@ -258,7 +327,7 @@ public struct Project: Equatable, Sendable {
             at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
         ).sorted(by: { $0.path < $1.path }) where !excluded.contains(entry.standardizedFileURL.path) {
             let path = relative.isEmpty ? entry.lastPathComponent : relative + "/" + entry.lastPathComponent
-            let isPlainFolder = try Self.isDirectory(entry) && !["xcassets", "xcdatamodeld", "bundle", "icon", "mlpackage"].contains(entry.pathExtension)
+            let isPlainFolder = try Self.isDirectory(entry) && !Self.bundles.contains(entry.pathExtension)
             if !isPlainFolder {
                 try add(file: entry, relative: path)
             } else if !Self.skips(entry.lastPathComponent) {

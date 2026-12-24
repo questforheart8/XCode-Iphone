@@ -173,8 +173,10 @@ public actor Terminal {
               mkdir, touch, cp [-r], mv, rm [-r], echo, sort, zip, unzip
               Join with |, &&, ;  Save output with > or >>
     Project   build, clean, export, open <file or link>
+              app [name]    shows the project's apps, or chooses the one to build
     GitHub    git clone <owner/name>, git connect <owner/name>
-              git status, git pull [--mine|--theirs], git push "message"
+              git status, git diff [file], git restore <file>
+              git pull [--mine|--theirs], git push "message"
               git push --new-branch <name> "message"
               git branch [name], git switch <name>, git merge <name>
     Claude    claude        opens Claude Code, which works on the GitHub copy
@@ -375,6 +377,15 @@ public actor Terminal {
             return try await execute([Word(text: "build")], input: "", print: print)
         case "report":
             return try await needHost().sendReport(of: project()) ? "Sent.\n" : "Not sent.\n"
+        case "app":
+            let place = try project(), apps = try Project.apps(in: place)
+            if let name = arguments.first {
+                guard let app = apps.first(where: { $0.name == name }) else { throw Failure(text: "This project has no iPhone app called \(name).") }
+                try Project.choose(app, in: place)
+            }
+            let chosen = try Project.chosenApp(in: place)
+            return apps.isEmpty ? "This project has no Xcode project file.\n"
+                : apps.map { ($0 == chosen ? "* " : "  ") + $0.name + "  (\($0.file))\n" }.joined()
         case "git": return try await git(arguments)
         case "python", "python3", "node", "npm", "sh", "bash", "xcodebuild", "swift", "ssh", "brew":
             throw Failure(text: "\(name) can't run here, because iOS can't start other programs. Type help for the commands.")
@@ -391,6 +402,11 @@ public actor Terminal {
     private func project() throws -> URL {
         guard let name = folder.split(separator: "/").first else { throw Failure(text: "Go into a project first, for example: cd MyApp") }
         return scope.root.appendingPathComponent(String(name))
+    }
+
+    /// A path as GitHub knows it, from the top of the project.
+    private func projectPath(_ path: String) throws -> String {
+        FileScope(try project()).relative(try scope.resolve(path, from: folder))
     }
 
     private func git(_ arguments: [String]) async throws -> String {
@@ -427,6 +443,20 @@ public actor Terminal {
         case "pull":
             let changes = try await sync.pull(arguments.contains("--mine") ? .mine : arguments.contains("--theirs") ? .theirs : .ask)
             return changes.isEmpty ? "Already up to date.\n" : list(changes)
+        case "diff":
+            let changes = try sync.status(), all = changes.added + changes.changed + changes.deleted
+            let start = try value.map(projectPath)
+            let chosen = all.filter { path in start.map { $0.isEmpty || path == $0 || path.hasPrefix($0 + "/") } ?? true }
+            var text = ""
+            for path in chosen.sorted() {
+                text += "--- \(path)\n" + (try await sync.changedLines(path)?.text ?? "This file isn't text.\n")
+            }
+            return text.isEmpty ? "No changes.\n" : text
+        case "restore":
+            guard let value else { throw Failure(text: "Usage: git restore file") }
+            let path = try projectPath(value)
+            try await sync.restore(path)
+            return "\(path) is as it was at the last pull or push.\n"
         case "push", "commit":
             var words = arguments.dropFirst().filter { $0 != "-m" }
             if words.first == "--new-branch", words.count > 2 {
@@ -450,7 +480,7 @@ public actor Terminal {
             guard let value else { throw Failure(text: "Usage: git merge branch") }
             let changes = try await sync.merge(value)
             return changes.isEmpty ? "Nothing to merge.\n" : list(changes)
-        default: throw Failure(text: "git knows: clone, connect, status, pull, push, branch, switch, merge.")
+        default: throw Failure(text: "git knows: clone, connect, status, diff, restore, pull, push, branch, switch, merge.")
         }
     }
 }

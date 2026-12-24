@@ -1,14 +1,16 @@
 import Foundation
 
-/// Reads the app target of an `.xcodeproj`: which files it builds, and the settings that matter for an IPA.
+/// Reads the app target of an `.xcodeproj` or of XcodeGen's `project.yml`: which files it builds, and the settings that matter for an IPA.
 struct XcodeProject {
     enum ReadError: Error, LocalizedError {
         case unreadable(String)
         case noAppTarget
+        case badSpec(String, String)
         var errorDescription: String? {
             switch self {
             case .unreadable(let why): return "The Xcode project file can't be read: \(why)."
             case .noAppTarget: return "The Xcode project has no iPhone app target."
+            case .badSpec(let file, let why): return "\(file) can't be read. \(why)."
             }
         }
     }
@@ -35,28 +37,57 @@ struct XcodeProject {
     /// Everything in the project file, by id.
     let objects: [String: Object]
     let projectID: String, targetID: String
+    /// The whole Info.plist, for projects that describe it instead of having the file.
+    let infoProperties: Object?
     private var parents: [String: String] = [:]
     private let root: URL
 
-    /// `file` is the `.xcodeproj` folder. Without a `target`, the first iPhone app target is read.
-    init(_ file: URL, target wanted: String? = nil) throws {
-        root = file.deletingLastPathComponent().standardizedFileURL
+    /// Everything in a project file by id, and the id of the project itself.
+    private static func load(_ file: URL) throws -> ([String: Object], String) {
+        if file.pathExtension != "xcodeproj" {
+            let spec = try XcodeGenSpec(file)
+            return (spec.objects, spec.projectID)
+        }
         let data = try Data(contentsOf: file.appendingPathComponent("project.pbxproj"))
         guard let top = (try? OldPlist.parse(data))?.value as? Object,
               let raw = top["objects"] as? Object, let rootID = top["rootObject"] as? String else {
             throw ReadError.unreadable("its format is unknown")
         }
-        let objects = raw.compactMapValues { $0 as? Object }
+        return (raw.compactMapValues { $0 as? Object }, rootID)
+    }
+
+    /// The names of the app targets that can run on an iPhone. Those that say so come before those that say nothing.
+    static func apps(in file: URL) throws -> [String] {
+        let (objects, project) = try load(file)
+        return appTargets(objects, project).map { objects[$0]?["name"] as? String ?? "App" }
+    }
+
+    private static func appTargets(_ objects: [String: Object], _ project: String) -> [String] {
+        let targets = (objects[project]?["targets"] as? [String] ?? []).filter { objects[$0].map(product) == "application" }
+        func isForIPhone(_ id: String) -> Bool? {
+            let all = settings(objects[project]!, objects).merging(settings(objects[id]!, objects)) { $1 }
+            if let platforms = all["SUPPORTED_PLATFORMS"], !platforms.contains("$(") { return platforms.contains("iphoneos") }
+            return all["SDKROOT"].flatMap { $0 == "auto" || $0.contains("$(") ? nil : $0 == "iphoneos" }
+        }
+        return targets.filter { isForIPhone($0) == true } + targets.filter { isForIPhone($0) == nil }
+    }
+
+    /// `file` is the `.xcodeproj` folder or the `project.yml`. `target` is an id in it. Without one, the app called
+    /// `app` is read, or else the first iPhone app.
+    init(_ file: URL, target wanted: String? = nil, app: String? = nil) throws {
+        root = file.deletingLastPathComponent().standardizedFileURL
+        let (objects, rootID) = try Self.load(file)
         self.objects = objects
 
         let project = objects[rootID] ?? [:]
         projectID = rootID
-        let targetIDs = project["targets"] as? [String] ?? []
-        let apps = targetIDs.filter { objects[$0].map(Self.product) == "application" }
-        guard let id = wanted ?? apps.first(where: { Self.isForIPhone(objects[$0]!, project, objects) }) ?? apps.first,
+        let apps = Self.appTargets(objects, rootID)
+        guard let id = wanted ?? apps.first(where: { objects[$0]?["name"] as? String == app }) ?? apps.first,
               let target = objects[id] else { throw ReadError.noAppTarget }
         targetID = id
         targetName = target["name"] as? String ?? "App"
+        infoProperties = target["infoProperties"] as? Object
+        warnings = (wanted == nil ? project["warnings"] as? [String] ?? [] : []) + (target["warnings"] as? [String] ?? [])
         for (id, object) in objects {
             for child in object["children"] as? [String] ?? [] { parents[child] = id }
         }
@@ -197,11 +228,6 @@ struct XcodeProject {
         (configuration(owner, objects)["buildSettings"] as? Object ?? [:]).compactMapValues { value in
             value as? String ?? (value as? [String])?.joined(separator: " ")
         }
-    }
-
-    private static func isForIPhone(_ target: Object, _ project: Object, _ objects: [String: Object]) -> Bool {
-        let all = settings(project, objects).merging(settings(target, objects)) { $1 }
-        return all["SDKROOT"] == "iphoneos" || (all["SUPPORTED_PLATFORMS"]?.contains("iphoneos") ?? false)
     }
 
     /// A build setting with `$(OTHER)` filled in, or nil if it is missing or uses something unknown.

@@ -12,13 +12,14 @@ public typealias HTTP = @Sendable (URLRequest) async throws -> (Data, HTTPURLRes
 /// The `git` program can't run on iPhone, so there is no local history: only the last synced commit is remembered.
 public struct GitHubSync: Sendable {
     public enum SyncError: Error, LocalizedError, Equatable {
-        case badName, notConnected, nothingToPush, pullFirst, unpushed, tooLarge
+        case badName, notConnected, unchanged(String), nothingToPush, pullFirst, unpushed, tooLarge
         case damaged(String), mergeConflict(String)
         case conflicts([String]), service(Int, String)
         public var errorDescription: String? {
             switch self {
             case .badName: return "Write the repository as owner/name."
             case .notConnected: return "This project isn't connected to GitHub."
+            case .unchanged(let path): return "\(path) has no changes."
             case .nothingToPush: return "There are no changes to push."
             case .pullFirst: return "GitHub has newer changes. Pull first."
             case .unpushed: return "There are changes that aren't on GitHub yet. Push them first."
@@ -114,6 +115,44 @@ public struct GitHubSync: Sendable {
         }
         guard parts.count == 2, isSafe else { throw SyncError.badName }
         return (parts[0], parts[1])
+    }
+
+    // MARK: Seeing and undoing changes
+
+    /// A file as it was at the last sync, or nil if it wasn't there.
+    func original(_ path: String) async throws -> Data? {
+        let state = try state()
+        guard let entry = state.files[path] else { return nil }
+        return try await download([(path, entry.sha)], state).first?.1
+    }
+
+    /// The lines of a file that changed here since the last sync. Nil if the file isn't text.
+    public func changedLines(_ path: String) async throws -> TextDiff? {
+        let url = try FileScope(folder).resolve(path)
+        let old = try await original(path) ?? Data()
+        let new = FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : Data()
+        func text(_ data: Data) -> String? { data.prefix(8192).contains(0) ? nil : String(data: data, encoding: .utf8) }
+        guard let before = text(old), let after = text(new) else { return nil }
+        return TextDiff(from: before, to: after)
+    }
+
+    /// Puts one file back as it was at the last sync. A file that is new here is deleted.
+    public func restore(_ path: String) async throws {
+        let changes = try status(), url = try FileScope(folder).resolve(path), fm = FileManager.default
+        guard (changes.added + changes.changed + changes.deleted).contains(path) else { throw SyncError.unchanged(path) }
+        // The Xcode project file lists the files, so it must follow. If it can't be changed, the file still goes back.
+        var editor = path.hasSuffix(".pbxproj") ? nil : try? ProjectEditor(folder)
+        guard let data = try await original(path) else {
+            try fm.removeItem(at: url)
+            try? editor?.remove(url)
+            return
+        }
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        if changes.deleted.contains(path), let list = editor?.path(in: folder),
+           let before = try? await original(list), String(decoding: before, as: UTF8.self).contains(url.lastPathComponent) {
+            try? editor?.add(url)
+        }
     }
 
     /// What changed here since the last sync.
@@ -538,6 +577,7 @@ enum Glob {
     static func matches(_ pattern: String, _ text: String) -> Bool {
         var expression = "", rest = pattern[...]
         while let next = rest.first {
+            if rest.hasPrefix("**/") { expression += "(.*/)?"; rest = rest.dropFirst(3); continue }
             if rest.hasPrefix("**") { expression += ".*"; rest = rest.dropFirst(2); continue }
             switch next {
             case "*": expression += "[^/]*"

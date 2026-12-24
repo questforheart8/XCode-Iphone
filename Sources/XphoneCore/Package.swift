@@ -51,6 +51,55 @@ struct PackageReference: Equatable, Sendable {
     }
 }
 
+/// The exact versions a project locked, from Xcode's `Package.resolved`.
+struct PackagePins {
+    struct Pin: Decodable {
+        struct State: Decodable { let version: String?, branch: String?, revision: String? }
+        let location: String?, repositoryURL: String?, state: State
+    }
+    private struct File: Decodable {
+        struct Old: Decodable { let pins: [Pin] }
+        let pins: [Pin]?, object: Old?
+    }
+    private var pins: [String: Pin.State] = [:]
+
+    /// Reads the files that belong to a project file. The project's own comes before that of a workspace beside it.
+    init(for project: URL) {
+        let folder = project.deletingLastPathComponent(), shared = "xcshareddata/swiftpm/Package.resolved"
+        let spaces = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "xcworkspace" }.sorted { $0.path < $1.path }
+        let files = [project.appendingPathComponent("project.xcworkspace/" + shared)] + spaces.map { $0.appendingPathComponent(shared) }
+            + [folder.appendingPathComponent("Package.resolved")]
+        for file in files {
+            guard let data = try? Data(contentsOf: file), let found = try? JSONDecoder().decode(File.self, from: data) else { continue }
+            for pin in found.pins ?? found.object?.pins ?? [] {
+                let key = Self.key(pin.location ?? pin.repositoryURL ?? "")
+                if pins[key] == nil { pins[key] = pin.state }
+            }
+        }
+    }
+
+    private static func key(_ link: String) -> String {
+        let link = link.lowercased().replacingOccurrences(of: "git@github.com:", with: "github.com/")
+        let name = link.hasSuffix(".git") ? String(link.dropLast(4)) : link
+        return name.split(separator: "/").suffix(2).joined(separator: "/")
+    }
+
+    /// The locked commit of a package and what to call it, unless the project now asks for something else.
+    func pin(_ link: String, _ requirement: PackageReference.Requirement) -> (revision: String, name: String)? {
+        guard let state = pins[Self.key(link)], let revision = state.revision else { return nil }
+        let name = state.version ?? state.branch ?? String(revision.prefix(7))
+        let fits: Bool
+        switch requirement {
+        case .branch(let wanted): fits = state.branch == wanted
+        case .revision(let wanted): fits = revision.hasPrefix(wanted)
+        case .exact(let wanted) where state.version == wanted: fits = true
+        default: fits = state.version.map { requirement.newest(of: [$0]) != nil } ?? false
+        }
+        return fits ? (revision, name) : nil
+    }
+}
+
 public enum PackageError: Error, LocalizedError, Equatable {
     case notDownloaded([String])
     case unreadable(String, String)
@@ -342,15 +391,19 @@ public struct PackageStore: Sendable {
 
     /// Downloads what is missing, including the packages that packages need.
     public func download(for project: URL, progress: @Sendable (String) -> Void = { _ in }) async throws {
-        guard let file = try Project.xcodeProjectFile(in: project) else { return }
-        var waiting = try XcodeProject(file).packages, seen: Set<String> = []
+        guard let (file, xcode) = try Project.xcodeProject(in: project) else { return }
+        let pins = PackagePins(for: file)
+        var waiting = xcode.packages, seen: Set<String> = []
         while !waiting.isEmpty {
             let package = waiting.removeFirst()
             guard seen.insert(package.identity).inserted else { continue }
             let target = location(of: package)
-            if case .link(let link, let requirement) = package.location, !isCurrent(target, link, requirement) {
-                progress("Downloading \(package.identity)")
-                try await fetch(package.identity, link, requirement, to: target)
+            if case .link(let link, let wanted) = package.location {
+                let pin = pins.pin(link, wanted), requirement = pin.map { .revision($0.revision) } ?? wanted
+                if !isCurrent(target, link, requirement) {
+                    progress("Downloading \(package.identity)" + (pin.map { " \($0.name), the version the project locked" } ?? ""))
+                    try await fetch(package.identity, link, requirement, to: target)
+                }
             }
             waiting += try manifest(at: target).packages
         }

@@ -6,7 +6,7 @@ It has a project browser, a code editor, a terminal, and two-way syncing with Gi
 
 ## Status
 
-- **Tested on Linux, with the same compiler version:** reading projects, compiling and linking, packages, frameworks, extensions, the IPA, the terminal, and syncing against a stand-in for GitHub.
+- **Tested on Linux, with the same compiler version:** reading Xcode projects and XcodeGen's `project.yml`, locked package versions, showing and undoing changes, compiling and linking, packages, frameworks, extensions, the IPA, the terminal, and syncing against a stand-in for GitHub.
 - **Written, never compiled or run:** the app's screens in `App/`, and the compiler running inside an app.
 - **Never tried with Apple's real iOS SDK:** SwiftUI, asset colours and Core Data.
 

@@ -48,6 +48,38 @@ final class ProjectEditorTests: FolderTestCase {
         XCTAssertTrue(text("Cat.xcodeproj/project.pbxproj")!.contains("SDKROOT = iphoneos;"))
     }
 
+    /// Fixed values in an app's own Info.plist count, until the person changes them in Xphone.
+    func testInfoPlistValues() throws {
+        try write("Cat.xcodeproj/project.pbxproj", old.replacingOccurrences(of: "SDKROOT =", with: "INFOPLIST_FILE = Own.plist; SDKROOT ="))
+        try write("Own.plist", "<plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key>\n<string>4.2</string>"
+            + "<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string><key>CFBundleDisplayName</key><string>The Cat</string></dict></plist>")
+        var project = try Project.read(folder)
+        XCTAssertEqual([project.version, project.buildNumber, project.displayName], ["4.2", "1", "The Cat"])
+        var editor = try XCTUnwrap(ProjectEditor(folder))
+        try editor.set(["MARKETING_VERSION": "5"])
+        project = try Project.read(folder)
+        XCTAssertEqual([project.version, project.displayName], ["5", "The Cat"])
+        XCTAssertTrue(text("Own.plist")!.contains("<string>$(MARKETING_VERSION)</string>"))
+    }
+
+    func testChoosingAnApp() throws {
+        try write("Dogs/Dog.xcodeproj/project.pbxproj", old.replacingOccurrences(of: "name = Cat;", with: "name = Dog;"))
+        try write("Dogs/Code/App.swift", "@main struct A {}")
+        try write("Macs/Mac.xcodeproj/project.pbxproj", old.replacingOccurrences(of: "iphoneos", with: "macosx"))
+        let apps = try Project.apps(in: folder)
+        XCTAssertEqual(apps, [.init(file: "Cat.xcodeproj", name: "Cat"), .init(file: "Dogs/Dog.xcodeproj", name: "Dog")])
+        XCTAssertEqual(try Project.read(folder).name, "Cat")
+        try Project.choose(apps[1], in: folder)
+        XCTAssertEqual(try Project.read(folder).name, "Dog")
+        var editor = try XCTUnwrap(ProjectEditor(folder))
+        try editor.set(["MARKETING_VERSION": "3"])
+        XCTAssertEqual(try Project.read(folder).version, "3")
+        XCTAssertFalse(text("Cat.xcodeproj/project.pbxproj")!.contains("= 3;"))
+        // A choice that is gone doesn't stop the build.
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("Dogs"))
+        XCTAssertEqual(try Project.read(folder).name, "Cat")
+    }
+
     func testSettingsFiles() throws {
         try write("Code/Base.xcconfig", "MARKETING_VERSION = 9 // not used\nPRODUCT_BUNDLE_IDENTIFIER = com.me.$(TARGET_NAME)\nIPHONEOS_DEPLOYMENT_TARGET[sdk=x] = 1")
         try write("Code/App.xcconfig", "#include \"Base.xcconfig\"\nCURRENT_PROJECT_VERSION = 7")
