@@ -11,7 +11,11 @@ final class Workspace: ObservableObject, Identifiable {
         let text: String
         var errorDescription: String? { text }
     }
-    private struct Options: Codable { var keepsLog = false, followsGitHub = false }
+    private struct Options: Codable {
+        var keepsLog = false, followsGitHub = false
+        /// Optional, because choices saved by earlier versions don't have it.
+        var isDebug: Bool?
+    }
 
     let folder: URL
     unowned let app: AppModel
@@ -33,6 +37,10 @@ final class Workspace: ObservableObject, Identifiable {
     var keepsLog: Bool {
         get { options.keepsLog }
         set { options.keepsLog = newValue; saveOptions() }
+    }
+    var isDebug: Bool {
+        get { options.isDebug ?? false }
+        set { options.isDebug = newValue; saveOptions() }
     }
     var followsGitHub: Bool {
         get { options.followsGitHub }
@@ -74,7 +82,7 @@ final class Workspace: ObservableObject, Identifiable {
                     print(step)
                     Task { @MainActor in self.report(step) }
                 }
-                let (output, warnings) = try await CompilerService.shared.build(folder, name: name, keepsLog: keepsLog, stop: stop) { step in
+                let (output, warnings) = try await CompilerService.shared.build(folder, name: name, debug: isDebug, keepsLog: keepsLog, stop: stop) { step in
                     print(step)
                     Task { @MainActor in self.report(step) }
                 }

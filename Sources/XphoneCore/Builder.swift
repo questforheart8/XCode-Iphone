@@ -7,9 +7,13 @@ public struct Builder {
     /// Makes a square PNG of the given size. The app passes one in, because it needs UIKit.
     let resizeIcon: ((URL, Int) -> Data?)?
 
-    public init(compiler: Compiler, layout: SDKLayout, resizeIcon: ((URL, Int) -> Data?)? = nil) {
+    /// Makes a PNG of a PDF at some scale, or of another picture in its own size. Also from the app.
+    let draw: ((URL, Int?) -> Data?)?
+
+    public init(compiler: Compiler, layout: SDKLayout, resizeIcon: ((URL, Int) -> Data?)? = nil, draw: ((URL, Int?) -> Data?)? = nil) {
         self.compiler = compiler
         self.layout = layout
+        self.draw = draw
         self.resizeIcon = resizeIcon
     }
 
@@ -124,6 +128,12 @@ public struct Builder {
             try Data(LogKeeper.source.utf8).write(to: file)
             nativeFiles.append(file)
         }
+        if project.kind != .library,
+           let support = AppSupport.source(darkPictures: !project.darkImages.isEmpty, accent: project.kind == .app ? project.colors[project.accentColor] : nil) {
+            let file = objects.appendingPathComponent("XphoneSupport.c")
+            try Data(support.utf8).write(to: file)
+            nativeFiles.append(file)
+        }
         for (index, source) in nativeFiles.enumerated() {
             let object = objects.appendingPathComponent("\(index).o")
             try compile("Compiling \(source.lastPathComponent)", to: object) {
@@ -152,7 +162,7 @@ public struct Builder {
             return copy
         }
         var extra = project.dataModels.compactMap { model in model.swiftSource().map { (model.name + "+Generated.swift", $0) } }
-        if let symbols = AssetSymbols.source(images: project.imageNames, colors: project.colors, usedIn: texts,
+        if let symbols = AssetSymbols.source(images: project.imageNames, dark: project.kind == .library ? [] : project.darkImages, accent: project.accentColor, colors: project.colors, usedIn: texts,
                                              hasImageResource: (Double(project.deploymentTarget.split(separator: ".").first ?? "") ?? 0) >= 17) {
             extra.append(("XphoneAssets.swift", symbols))
         }
@@ -211,6 +221,11 @@ public struct Builder {
             // The app's own files win over a library's.
             if !fm.fileExists(atPath: target.path) { try fm.copyItem(at: resource.source, to: target) }
         }
+        for drawing in project.drawings {
+            guard let draw else { continue }
+            guard let data = draw(drawing.source, drawing.scale) else { throw BuildError.unreadablePicture(drawing.source.lastPathComponent) }
+            try data.write(to: place(drawing.path))
+        }
         for (path, data) in project.generated { try data.write(to: place(path)) }
         #if canImport(CoreData)
         for model in project.dataModels { try model.write(to: app, moduleName: project.moduleName) }
@@ -236,6 +251,8 @@ public struct Builder {
         if !project.nativeFiles.isEmpty { arguments += ["-emit-objc-header-path", header.path] }
         if !project.hasMainFile { arguments.append("-parse-as-library") }
         if project.kind == .appExtension { arguments.append("-application-extension") }
+        // Debug builds check assertions, but are optimised all the same.
+        if project.isDebug { arguments += ["-assert-config", "Debug"] }
         return arguments
     }
 

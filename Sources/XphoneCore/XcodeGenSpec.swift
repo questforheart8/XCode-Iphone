@@ -12,17 +12,19 @@ struct XcodeGenSpec {
 
     private let root: URL, spec: Yaml
     private var counter = 0
-    /// The settings that count are those of the release build.
-    private var configuration = "Release"
+    private var configuration: String
+    private let isDebug: Bool
 
-    init(_ file: URL) throws {
+    init(_ file: URL, debug: Bool = false) throws {
+        isDebug = debug
+        configuration = debug ? "Debug" : "Release"
         root = file.deletingLastPathComponent().standardizedFileURL
         var notes: [String] = []
         do { spec = try Self.load(file, &notes, depth: 0) } catch {
             throw XcodeProject.ReadError.badSpec(file.lastPathComponent, error.localizedDescription)
         }
         let kinds = spec["configs"]?.map ?? [:]
-        if !kinds.isEmpty, kinds["Release"] == nil, let name = kinds.filter({ $0.value.text == "release" }).keys.min() { configuration = name }
+        if !kinds.isEmpty, kinds[configuration] == nil, let name = kinds.filter({ $0.value.text == (debug ? "debug" : "release") }).keys.min() { configuration = name }
 
         var targets: [String: Yaml] = [:]
         for (name, target) in spec["targets"]?.map ?? [:] {
@@ -48,7 +50,8 @@ struct XcodeGenSpec {
         project["targets"] = targets.keys.sorted().map { "target " + $0 }
         project["packageReferences"] = packages()
         project["warnings"] = notes
-        var base: [String: String] = [:]
+        // What XcodeGen itself sets for debug builds.
+        var base = debug ? ["SWIFT_ACTIVE_COMPILATION_CONDITIONS": "DEBUG", "GCC_PREPROCESSOR_DEFINITIONS": "$(inherited) DEBUG=1"] : [:]
         if let version = spec["options"]?["deploymentTarget"]?["iOS"]?.text { base["IPHONEOS_DEPLOYMENT_TARGET"] = version }
         project["buildConfigurationList"] = configurations(base.merging(settings(spec["settings"])) { $1 }, spec["configFiles"])
         objects[projectID] = project
@@ -98,7 +101,7 @@ struct XcodeGenSpec {
     }
 
     private mutating func configurations(_ settings: [String: String], _ files: Yaml?) -> String {
-        var object: Object = ["isa": "XCBuildConfiguration", "name": "Release", "buildSettings": settings]
+        var object: Object = ["isa": "XCBuildConfiguration", "name": isDebug ? "Debug" : "Release", "buildSettings": settings]
         if let path = files?.text ?? files?[configuration]?.text { object["baseConfigurationReference"] = reference(path) }
         let id = add(object)
         return add(["isa": "XCConfigurationList", "buildConfigurations": [id]])
@@ -148,6 +151,10 @@ struct XcodeGenSpec {
             // XcodeGen writes this Info.plist itself, so the file is usually not on GitHub.
             object["infoProperties"] = info["properties"]?.plist as? [String: Any] ?? [String: Any]()
             own["INFOPLIST_FILE"] = own["INFOPLIST_FILE"] ?? info["path"]?.text
+        }
+        if let entitlements = target["entitlements"] {
+            object["entitlements"] = entitlements["properties"]?.map.keys.sorted() ?? []
+            own["CODE_SIGN_ENTITLEMENTS"] = own["CODE_SIGN_ENTITLEMENTS"] ?? entitlements["path"]?.text
         }
         object["buildConfigurationList"] = configurations(own, target["configFiles"])
 

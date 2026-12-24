@@ -43,9 +43,9 @@ struct XcodeProject {
     private let root: URL
 
     /// Everything in a project file by id, and the id of the project itself.
-    private static func load(_ file: URL) throws -> ([String: Object], String) {
+    private static func load(_ file: URL, debug: Bool = false) throws -> ([String: Object], String) {
         if file.pathExtension != "xcodeproj" {
-            let spec = try XcodeGenSpec(file)
+            let spec = try XcodeGenSpec(file, debug: debug)
             return (spec.objects, spec.projectID)
         }
         let data = try Data(contentsOf: file.appendingPathComponent("project.pbxproj"))
@@ -74,9 +74,9 @@ struct XcodeProject {
 
     /// `file` is the `.xcodeproj` folder or the `project.yml`. `target` is an id in it. Without one, the app called
     /// `app` is read, or else the first iPhone app.
-    init(_ file: URL, target wanted: String? = nil, app: String? = nil) throws {
+    init(_ file: URL, target wanted: String? = nil, app: String? = nil, debug: Bool = false) throws {
         root = file.deletingLastPathComponent().standardizedFileURL
-        let (objects, rootID) = try Self.load(file)
+        let (objects, rootID) = try Self.load(file, debug: debug)
         self.objects = objects
 
         let project = objects[rootID] ?? [:]
@@ -94,12 +94,12 @@ struct XcodeProject {
         // Later ones win: the project's settings file, the project, the target's settings file, the target.
         var all: [String: String] = [:]
         for owner in [project, target] {
-            let configuration = Self.configuration(owner, objects)
+            let configuration = Self.configuration(owner, objects, debug: debug)
             if let id = configuration["baseConfigurationReference"] as? String,
                let file = Self.url(of: id, objects, parents, root) {
                 all.merge(Self.settingsFile(file)) { $1 }
             }
-            all.merge(Self.settings(owner, objects)) { $1 }
+            all.merge(Self.settings(owner, objects, debug: debug)) { $1 }
         }
         settings = all
         for id in target["dependencies"] as? [String] ?? [] {
@@ -142,6 +142,17 @@ struct XcodeProject {
                 packages.append(PackageReference(location: .link(link, requirement)))
             }
         }
+    }
+
+    /// The capabilities the target asks for, such as `application-groups`.
+    var entitlements: [String] {
+        var keys = objects[targetID]?["entitlements"] as? [String] ?? []
+        if let path = setting("CODE_SIGN_ENTITLEMENTS"), let data = try? Data(contentsOf: root.appendingPathComponent(path)) {
+            keys += ((try? PropertyListSerialization.propertyList(from: data, format: nil)) as? Object ?? [:]).keys
+        }
+        // Every signed app has these two.
+        let names = Set(keys).subtracting(["application-identifier", "get-task-allow"])
+        return names.map { $0.replacingOccurrences(of: "com.apple.developer.", with: "").replacingOccurrences(of: "com.apple.security.", with: "") }.sorted()
     }
 
     /// The last part of a product type, such as `application`.
@@ -218,14 +229,14 @@ struct XcodeProject {
         return result
     }
 
-    private static func configuration(_ owner: Object, _ objects: [String: Object]) -> Object {
+    private static func configuration(_ owner: Object, _ objects: [String: Object], debug: Bool = false) -> Object {
         let list = objects[owner["buildConfigurationList"] as? String ?? ""] ?? [:]
         let all = (list["buildConfigurations"] as? [String] ?? []).compactMap { objects[$0] }
-        return all.first { $0["name"] as? String == "Release" } ?? all.first ?? [:]
+        return all.first { $0["name"] as? String == (debug ? "Debug" : "Release") } ?? all.first ?? [:]
     }
 
-    private static func settings(_ owner: Object, _ objects: [String: Object]) -> [String: String] {
-        (configuration(owner, objects)["buildSettings"] as? Object ?? [:]).compactMapValues { value in
+    private static func settings(_ owner: Object, _ objects: [String: Object], debug: Bool = false) -> [String: String] {
+        (configuration(owner, objects, debug: debug)["buildSettings"] as? Object ?? [:]).compactMapValues { value in
             value as? String ?? (value as? [String])?.joined(separator: " ")
         }
     }

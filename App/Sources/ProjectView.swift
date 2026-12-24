@@ -6,10 +6,14 @@ import XphoneCore
 struct ProjectView: View {
     @ObservedObject var workspace: Workspace
     @EnvironmentObject private var app: AppModel
+    @Environment(\.horizontalSizeClass) private var width
 
     var body: some View {
         TabView {
-            FolderView(workspace: workspace, folder: workspace.folder).tabItem { Label("Files", systemImage: "folder") }
+            Group {
+                if width == .regular { DeskView(workspace: workspace) } else { FolderView(workspace: workspace, folder: workspace.folder) }
+            }
+            .tabItem { Label("Files", systemImage: "folder") }
             BuildView(workspace: workspace).tabItem { Label("Build", systemImage: "hammer") }.badge(workspace.issues.filter { $0.severity == .error }.count)
             GitHubView(workspace: workspace).tabItem { Label("GitHub", systemImage: "arrow.triangle.branch") }
             TerminalView(model: app.terminal, folder: workspace.folder).tabItem { Label("Terminal", systemImage: "terminal") }
@@ -123,6 +127,7 @@ struct FolderView: View {
     @ViewBuilder private func destination(_ item: URL) -> some View {
         if scope.isFolder(item) { FolderView(workspace: workspace, folder: item) }
         else if ["png", "jpg", "jpeg", "heic", "gif", "webp"].contains(item.pathExtension.lowercased()) { PictureView(url: item) }
+        else if item.pathExtension.lowercased() == "plist" { PlistView(url: item, workspace: workspace) }
         else { EditorView(item, workspace: workspace) }
     }
 
@@ -213,7 +218,7 @@ struct FolderView: View {
     }
 }
 
-private struct PictureView: View {
+struct PictureView: View {
     let url: URL
     var body: some View {
         Group {
@@ -254,8 +259,9 @@ struct BuildView: View {
                     }
                     Button("Build again", action: workspace.startBuild)
                 }
+                Toggle("Debug build", isOn: .init(get: { workspace.isDebug }, set: { workspace.isDebug = $0 })).disabled(workspace.isBuilding)
                 if app.sdk != .ready { Text("The iOS SDK is missing. Add it in Settings, on the first screen.").foregroundStyle(.secondary) }
-            } footer: { Text("The IPA is unsigned. Sign it in your installer.") }
+            } footer: { Text("The IPA is unsigned. Sign it in your installer. A debug build includes the code marked #if DEBUG and uses the project's Debug settings.") }
 
             if workspace.canReport {
                 Section {

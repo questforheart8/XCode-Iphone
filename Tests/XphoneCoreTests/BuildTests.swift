@@ -155,12 +155,63 @@ final class BuildTests: FolderTestCase {
         XCTAssertEqual(AssetSymbols.symbols("URLIcon", dropping: "Image"), ["urlIcon"])
     }
 
+    func testDarkPicturesDrawingsAndAccent() throws {
+        try write("main.swift", "let b = Image(.photo)")
+        func picture(_ name: String, _ files: [(String, dark: Bool)]) throws {
+            for file in files { try write("A.xcassets/\(name).imageset/\(file.0)", file.0) }
+            let items = files.map { #"{"idiom":"universal","filename":"\#($0.0)"\#($0.dark ? #","appearances":[{"appearance":"luminosity","value":"dark"}]"# : "")}"# }
+            try write("A.xcassets/\(name).imageset/Contents.json", "{\"images\":[\(items.joined(separator: ","))]}")
+        }
+        try picture("photo", [("a.png", false), ("b.png", true)])
+        try picture("logo", [("a.pdf", false)])
+        try picture("shot", [("a.heic", false)])
+        try picture("draw", [("a.svg", false)])
+        try write("A.xcassets/AccentColor.colorset/Contents.json",
+                  #"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"1","green":"0","blue":"0","alpha":"1"}}}]}"#)
+        let project = try Project.read(folder), compiler = FakeCompiler()
+        XCTAssertEqual(project.darkImages, ["photo"])
+        XCTAssertEqual(project.warnings.count, 1)
+        XCTAssertTrue(project.warnings[0].contains("draw.imageset"))
+        let work = root.appendingPathComponent("work")
+        let output = try Builder(compiler: compiler, layout: layout, draw: { Data("\($0.lastPathComponent) \($1 ?? 0)".utf8) }).build(project, in: work)
+        let app = try Unzip.unpack(output.ipa, to: root.appendingPathComponent("out")).appendingPathComponent("My_App.app")
+        for (name, content) in ["photo.png": "a.png", "photo-xphone-dark.png": "b.png", "logo@2x.png": "a.pdf 2", "logo@3x.png": "a.pdf 3", "shot.png": "a.heic 0"] {
+            XCTAssertEqual(try? String(contentsOf: app.appendingPathComponent(name), encoding: .utf8), content, name)
+        }
+        XCTAssertEqual(compiler.clangCalls.compactMap(\.last).map { ($0 as NSString).lastPathComponent }, ["XphoneSupport.c"])
+        let code = try XCTUnwrap(compiler.swiftTexts["XphoneAssets.swift"])
+        for part in [#"let dark: Set<String> = ["photo"]"#, #"case ImageResource(name: "photo", bundle: .main): self.init("photo""#, "static var accentColor: Color"] { XCTAssertTrue(code.contains(part), part) }
+        XCTAssertThrowsError(try Builder(compiler: compiler, layout: layout, draw: { _, _ in nil }).build(project, in: work))
+    }
+
     func testStringCatalog() throws {
         try write("main.swift")
         try write("Localizable.xcstrings", #"{"sourceLanguage":"en","version":"1.0","strings":{"Hi":{"localizations":{"de":{"stringUnit":{"state":"translated","value":"Hallo"}}}}}}"#)
         let app = try build(Project.read(folder)).1
         let table = try PropertyListSerialization.propertyList(from: Data(contentsOf: app.appendingPathComponent("de.lproj/Localizable.strings")), format: nil)
         XCTAssertEqual(table as? [String: String], ["Hi": "Hallo"])
+    }
+
+    func testPluralForms() throws {
+        let catalog = #"""
+        {"sourceLanguage":"en","strings":{
+        "%lld cats":{"localizations":{"en":{"variations":{"plural":{"one":{"stringUnit":{"value":"%lld cat"}},"other":{"stringUnit":{"value":"%lld cats"}}}}}}},
+        "%@ has %lld":{"localizations":{"en":{"variations":{"plural":{"other":{"stringUnit":{"value":"%1$@ has %2$lld"}}}}}}},
+        "Mix":{"localizations":{"en":{"stringUnit":{"value":"%#@a@ left"},"substitutions":{"a":{"argNum":1,"formatSpecifier":"lld","variations":{"plural":{"other":{"stringUnit":{"value":"%arg cats"}}}}}}}}},
+        "Tap":{"localizations":{"en":{"variations":{"device":{"mac":{"stringUnit":{"value":"Click"}},"other":{"stringUnit":{"value":"Touch"}}}}}}}}}
+        """#
+        let files = try StringCatalog.files(Data(catalog.utf8), table: "L")
+        func read(_ name: String) throws -> [String: Any] {
+            try XCTUnwrap(PropertyListSerialization.propertyList(from: XCTUnwrap(files[name]), format: nil) as? [String: Any])
+        }
+        XCTAssertEqual(try read("en.lproj/L.strings") as? [String: String], ["Tap": "Touch"])
+        let forms = try read("en.lproj/L.stringsdict")
+        func rule(_ key: String, _ name: String) -> [String: String]? { (forms[key] as? [String: Any])?[name] as? [String: String] }
+        func format(_ key: String) -> String? { (forms[key] as? [String: Any])?["NSStringLocalizedFormatKey"] as? String }
+        XCTAssertEqual(rule("%lld cats", "value"), ["one": "%lld cat", "other": "%lld cats", "NSStringFormatSpecTypeKey": "NSStringPluralRuleType", "NSStringFormatValueTypeKey": "lld"])
+        XCTAssertEqual([format("%lld cats"), format("%@ has %lld"), format("Mix")], ["%#@value@", "%2$#@value@", "%1$#@a@ left"])
+        XCTAssertEqual(rule("Mix", "a")?["other"], "%1$lld cats")
+        XCTAssertEqual(StringCatalog.specifiers("100%% of %2$@ and %1$.2f"), [".2f", "@"].map { $0.replacingOccurrences(of: ".2", with: "") })
     }
 
     func testDataModel() throws {

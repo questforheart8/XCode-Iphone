@@ -17,16 +17,25 @@ public enum Highlighter {
     bool class public private protected namespace new delete true false id instancetype BOOL
     """
 
-    private static func expression(_ keywords: String, attributes: String) -> NSRegularExpression {
+    /// A Swift text can have code in it, with texts of its own.
+    private static let swiftText = {
+        let inner = #""(?:\\.|[^"\\\n])*""#
+        let level1 = #"(?:[^()"\n]|"# + inner + #"|\((?:[^()"\n]|"# + inner + #"|\([^()\n]*\))*\))*"#
+        let raw = ["##", "#"].map { $0 + "\"[\\s\\S]*?\"" + $0 }.joined(separator: "|")
+        return raw + #"|"(?:\\\("# + level1 + #"\)|\\.|[^"\\\n])*"?"#
+    }()
+    private static let cText = #""(?:\\.|[^"\\\n])*"?"#
+
+    private static func expression(_ keywords: String, text: String, attributes: String) -> NSRegularExpression {
         let words = keywords.split(separator: " ").joined(separator: "|")
         // Order matters: a comment or string is matched whole, so nothing inside it gets coloured.
         return try! NSRegularExpression(pattern: #"(//[^\n]*|/\*[\s\S]*?(?:\*/|\z))"#
-            + #"|("""[\s\S]*?(?:"""|\z)|"(?:\\.|[^"\\\n])*"?)"#
+            + ##"|(#*"""[\s\S]*?(?:"""#*|\z)|"## + text + ")"
             + #"|(\b(?:0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9]+)?)\b)"#
             + "|(\(attributes))|(\\b(?:\(words))\\b)|(\\b[A-Z][A-Za-z0-9_]*\\b)")
     }
-    private static let swift = expression(keywords, attributes: ##"[@#][A-Za-z_]+"##)
-    private static let c = expression(cKeywords, attributes: ##"[@#]\s*[A-Za-z_]+"##)
+    private static let swift = expression(keywords, text: swiftText, attributes: ##"[@#][A-Za-z_]+"##)
+    private static let c = expression(cKeywords, text: cText, attributes: ##"[@#]\s*[A-Za-z_]+"##)
     private static let kinds: [Kind] = [.comment, .string, .number, .attribute, .keyword, .type]
 
     public static func canColor(_ fileExtension: String) -> Bool {

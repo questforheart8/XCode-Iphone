@@ -315,6 +315,45 @@ public struct GitHubSync: Sendable {
             + names.filter { !chosen.contains($0) }.map { Branch(name: $0, changed: nil) }
     }
 
+    // MARK: History
+
+    public struct Version: Equatable, Sendable, Identifiable {
+        /// The commit's name.
+        public let id: String, message: String, author: String, date: Date?
+        public var title: String { message.split(whereSeparator: \.isNewline).first.map(String.init) ?? "" }
+    }
+    public struct FileChange: Equatable, Sendable, Identifiable {
+        public let path: String, status: String
+        /// The changed lines, in git's form. Nil for pictures and very large changes.
+        public let patch: String?
+        public var id: String { path }
+    }
+
+    /// The newest commits of this branch on GitHub.
+    public func history(limit: Int = 50) async throws -> [Version] {
+        struct Commit: Decodable {
+            struct Inner: Decodable { struct Person: Decodable { let name: String?, date: String? }; let message: String, author: Person? }
+            let sha: String, commit: Inner
+        }
+        let state = try state(), branch = state.branch.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? state.branch
+        let list: [Commit] = try await get("repos/\(state.owner)/\(state.repo)/commits?per_page=\(limit)&sha=\(branch)")
+        return list.map { item in
+            Version(id: item.sha, message: item.commit.message, author: item.commit.author?.name ?? "",
+                    date: item.commit.author?.date.flatMap { ISO8601DateFormatter().date(from: $0) })
+        }
+    }
+
+    /// The files one commit changed.
+    public func files(of version: String) async throws -> [FileChange] {
+        struct Commit: Decodable { struct File: Decodable { let filename: String, status: String, patch: String? }; let files: [File]? }
+        let state = try state()
+        let commit: Commit = try await get("repos/\(state.owner)/\(state.repo)/commits/\(version)")
+        return (commit.files ?? []).map { FileChange(path: $0.filename, status: $0.status, patch: $0.patch) }
+    }
+
+    /// The commit this copy last matched.
+    public var syncedVersion: String? { (try? state().commit).flatMap { $0.isEmpty ? nil : $0 } }
+
     /// Whether anyone can read the repository.
     public func isPublic() async throws -> Bool {
         struct Repository: Decodable { let `private`: Bool }
@@ -449,7 +488,7 @@ public struct GitHubSync: Sendable {
 
     /// The project's files with the names git would give their contents. Files already on GitHub are never ignored.
     private func localFiles(tracked: [String: Entry]) throws -> [String: String] {
-        let ignore = IgnoreRules((try? String(contentsOf: folder.appendingPathComponent(".gitignore"), encoding: .utf8)) ?? "")
+        var ignore = IgnoreRules()
         let fm = FileManager.default
         var result: [String: String] = [:]
         let trackedFolders = Set(tracked.keys.flatMap { path -> [String] in
@@ -457,6 +496,7 @@ public struct GitHubSync: Sendable {
             return parts.indices.map { parts[...$0].joined(separator: "/") }
         })
         func scan(_ url: URL, _ prefix: String) throws {
+            if let rules = try? String(contentsOf: url.appendingPathComponent(".gitignore"), encoding: .utf8) { ignore.add(rules, in: prefix) }
             for child in try fm.contentsOfDirectory(atPath: url.path) where !(prefix.isEmpty && [".git", ".xphone"].contains(child)) {
                 let path = prefix + child, target = url.appendingPathComponent(child)
                 if (try? fm.destinationOfSymbolicLink(atPath: target.path)) != nil { continue }
@@ -549,36 +589,56 @@ public struct GitHubSync: Sendable {
     }
 }
 
-/// The common parts of `.gitignore`. Lines that bring files back (`!name`) aren't supported, so those stay ignored.
+/// The rules of a project's `.gitignore` files. As in git, the last rule that fits a path decides.
 struct IgnoreRules {
-    private var rules: [(pattern: String, isPath: Bool, folderOnly: Bool)] = []
+    private struct Rule { let pattern: String, folder: String, isPath, folderOnly, bringsBack: Bool }
+    private var rules: [Rule] = []
 
-    init(_ text: String) {
-        for line in [".DS_Store", ".build/", "DerivedData/", "xcuserdata/"] + text.split(whereSeparator: \.isNewline).map(String.init) {
+    init(_ text: String = "") {
+        add(".DS_Store\n.build/\nDerivedData/\nxcuserdata/", in: "")
+        add(text, in: "")
+    }
+
+    /// Adds the rules of the `.gitignore` in a folder, which count only inside it. `folder` ends in a slash, or is empty.
+    mutating func add(_ text: String, in folder: String) {
+        for line in text.split(whereSeparator: \.isNewline) {
             var pattern = line.trimmingCharacters(in: .whitespaces)
-            guard !pattern.isEmpty, !pattern.hasPrefix("#"), !pattern.hasPrefix("!") else { continue }
+            let bringsBack = pattern.hasPrefix("!")
+            if bringsBack { pattern.removeFirst() }
+            if pattern.hasPrefix("\\#") || pattern.hasPrefix("\\!") { pattern.removeFirst() } else if pattern.hasPrefix("#") { continue }
             let folderOnly = pattern.hasSuffix("/")
             if folderOnly { pattern.removeLast() }
-            if pattern.hasPrefix("**/") { pattern = String(pattern.dropFirst(3)) }
+            if pattern.hasPrefix("**/"), !pattern.dropFirst(3).contains("/") { pattern = String(pattern.dropFirst(3)) }
+            guard !pattern.isEmpty else { continue }
             let isPath = pattern.contains("/")
             if pattern.hasPrefix("/") { pattern.removeFirst() }
-            rules.append((pattern, isPath, folderOnly))
+            rules.append(Rule(pattern: pattern, folder: folder, isPath: isPath, folderOnly: folderOnly, bringsBack: bringsBack))
         }
     }
 
     func matches(_ path: String, isFolder: Bool) -> Bool {
         let name = (path as NSString).lastPathComponent
-        return rules.contains { (isFolder || !$0.folderOnly) && Glob.matches($0.pattern, $0.isPath ? path : name) }
+        let last = rules.last { rule in
+            (isFolder || !rule.folderOnly) && path.hasPrefix(rule.folder)
+                && Glob.matches(rule.pattern, rule.isPath ? String(path.dropFirst(rule.folder.count)) : name)
+        }
+        return last.map { !$0.bringsBack } ?? false
     }
 }
 
 enum Glob {
-    /// `*` and `?` stay inside one folder; `**` can cross folders.
+    /// `*`, `?` and `[a-z]` stay inside one folder; `**` can cross folders.
     static func matches(_ pattern: String, _ text: String) -> Bool {
         var expression = "", rest = pattern[...]
         while let next = rest.first {
             if rest.hasPrefix("**/") { expression += "(.*/)?"; rest = rest.dropFirst(3); continue }
             if rest.hasPrefix("**") { expression += ".*"; rest = rest.dropFirst(2); continue }
+            if next == "[", let end = rest.dropFirst(2).firstIndex(of: "]") {
+                let set = rest[rest.index(after: rest.startIndex)..<end].replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "[", with: "\\[")
+                expression += "[" + (set.hasPrefix("!") ? "^" + set.dropFirst() : set) + "]"
+                rest = rest[rest.index(after: end)...]
+                continue
+            }
             switch next {
             case "*": expression += "[^/]*"
             case "?": expression += "[^/]"

@@ -5,6 +5,10 @@ import Foundation
 struct AssetCatalog {
     /// Pictures, with the file names that iOS looks for.
     private(set) var images: [Project.Resource] = []
+    /// Pictures of a kind that iOS can't find by name, which the build turns into PNGs.
+    private(set) var drawings: [Project.Drawing] = []
+    /// The pictures that also have a version for Dark Mode.
+    private(set) var darkNames: [String] = []
     /// The largest app icon picture.
     private(set) var icon: URL?
     private(set) var imageNames: [String] = []
@@ -62,21 +66,35 @@ struct AssetCatalog {
     }
 
     private mutating func addImages(_ folder: URL, _ name: String) {
-        let items = Self.items(folder).filter { $0.appearances == nil && ["universal", "iphone", nil].contains($0.idiom) }
+        let items = Self.items(folder).filter { ["universal", "iphone", nil].contains($0.idiom) }
+        guard add(items.filter { $0.appearances == nil }, folder, name) else { return skipped.append(folder.lastPathComponent) }
+        imageNames.append(name)
+        let dark = items.filter { $0.appearances?.count == 1 && $0.appearances?[0]["value"] == "dark" }
+        if add(dark, folder, name + AppSupport.darkMark) { darkNames.append(name) }
+    }
+
+    private mutating func add(_ items: [Contents.Item], _ folder: URL, _ name: String) -> Bool {
         var added = false
         for item in items {
             guard let file = item.filename else { continue }
             let source = folder.appendingPathComponent(file)
-            guard ["png", "jpg", "jpeg"].contains(source.pathExtension.lowercased()) else { continue }
             let scale = item.scale == nil || item.scale == "1x" ? "" : "@" + item.scale!
             // iOS finds pictures by name without an extension only when they are PNGs.
             let path = "\(name)\(scale).png"
-            if !images.contains(where: { $0.path == path }) {
+            switch source.pathExtension.lowercased() {
+            case "png", "jpg", "jpeg":
+                guard !images.contains(where: { $0.path == path }) else { continue }
                 images.append(Project.Resource(source: source, path: path))
-                added = true
+            case "heic", "webp": drawings.append(.init(source: source, path: path, scale: nil))
+            case "pdf":
+                // Drawings without a fixed size are made in the sizes that iPhones and iPads use.
+                let scales = item.scale.flatMap { Int($0.dropLast()) }.map { [$0] } ?? [2, 3]
+                drawings += scales.map { .init(source: source, path: name + ($0 == 1 ? "" : "@\($0)x") + ".png", scale: $0) }
+            default: continue
             }
+            added = true
         }
-        if added { imageNames.append(name) } else { skipped.append(folder.lastPathComponent) }
+        return added
     }
 
     private static func color(_ folder: URL) -> Color? {

@@ -175,7 +175,7 @@ public actor Terminal {
     Project   build, clean, export, open <file or link>
               app [name]    shows the project's apps, or chooses the one to build
     GitHub    git clone <owner/name>, git connect <owner/name>
-              git status, git diff [file], git restore <file>
+              git status, git diff [file], git restore <file>, git log
               git pull [--mine|--theirs], git push "message"
               git push --new-branch <name> "message"
               git branch [name], git switch <name>, git merge <name>
@@ -452,6 +452,11 @@ public actor Terminal {
                 text += "--- \(path)\n" + (try await sync.changedLines(path)?.text ?? "This file isn't text.\n")
             }
             return text.isEmpty ? "No changes.\n" : text
+        case "log":
+            let synced = sync.syncedVersion
+            return try await sync.history(limit: 20).map { version in
+                "\(version.id == synced ? "* " : "  ")\(version.id.prefix(7)) \(version.date.map { $0.formatted(.iso8601.year().month().day()) } ?? "") \(version.title) (\(version.author))\n"
+            }.joined()
         case "restore":
             guard let value else { throw Failure(text: "Usage: git restore file") }
             let path = try projectPath(value)
@@ -480,7 +485,7 @@ public actor Terminal {
             guard let value else { throw Failure(text: "Usage: git merge branch") }
             let changes = try await sync.merge(value)
             return changes.isEmpty ? "Nothing to merge.\n" : list(changes)
-        default: throw Failure(text: "git knows: clone, connect, status, diff, restore, pull, push, branch, switch, merge.")
+        default: throw Failure(text: "git knows: clone, connect, status, diff, restore, log, pull, push, branch, switch, merge.")
         }
     }
 }

@@ -123,6 +123,19 @@ final class FakeGitHub: @unchecked Sendable {
             }
             if let sha = after("/git/blobs/") { return (200, ["content": blobs[sha]!.base64EncodedString(options: .lineLength64Characters)]) }
             if let sha = after("/git/commits/") { return (200, ["sha": sha, "tree": ["sha": "tree-of-" + sha]]) }
+            if path == "/commits" {
+                var list: [Any] = [], next = parts.queryItems?.first { $0.name == "sha" }?.value.flatMap { branches[$0] }
+                while let sha = next {
+                    list.append(["sha": sha, "commit": ["message": commits[sha]!.message, "author": ["name": "Ann", "date": "2026-01-01T00:00:00Z"]]])
+                    next = commits[sha]!.parents.first
+                }
+                return (200, list)
+            }
+            if let sha = after("/commits/"), let commit = commits[sha] {
+                let old = commit.parents.first.map { commits[$0]!.tree } ?? [:]
+                let changed = commit.tree.filter { old[$0.key] != $0.value }.keys.sorted()
+                return (200, ["files": changed.map { ["filename": $0, "status": old[$0] == nil ? "added" : "modified", "patch": "+ x"] }])
+            }
             if let name = after("/commits/") {
                 return (200, ["commit": ["committer": ["date": name == "main" ? "2026-01-01T00:00:00Z" : "2026-02-01T00:00:00Z"]]])
             }

@@ -10,6 +10,7 @@ public enum BuildError: Error, Equatable, CustomStringConvertible, LocalizedErro
     case linkFailed(String, log: String)
     case invalidSettings(String)
     case notAnIOSExecutable(String)
+    case unreadablePicture(String)
 
     public var errorDescription: String? { description }
 
@@ -32,6 +33,8 @@ public enum BuildError: Error, Equatable, CustomStringConvertible, LocalizedErro
             return "Linking failed:\n\(message)"
         case .invalidSettings(let problem):
             return problem
+        case .unreadablePicture(let name):
+            return "The picture \(name) can't be read."
         case .notAnIOSExecutable(let detail):
             return "The linked file is not a valid iPhone app executable: \(detail)"
         }

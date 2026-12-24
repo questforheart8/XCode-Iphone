@@ -10,6 +10,12 @@ public struct Project: Equatable, Sendable {
         public let path: String
     }
 
+    struct Drawing: Equatable, Sendable {
+        let source: URL, path: String
+        /// Nil keeps the picture's own size.
+        let scale: Int?
+    }
+
     public enum Kind: Sendable { case app, appExtension, library }
 
     public var kind = Kind.app
@@ -40,6 +46,9 @@ public struct Project: Equatable, Sendable {
     public var icon: URL?
     /// Pictures and colours by name, for the code that Xphone writes to reach them.
     var imageNames: [String] = []
+    var darkImages: [String] = []
+    var drawings: [Drawing] = []
+    var accentColor = "AccentColor"
     var colors: [String: AssetCatalog.Color] = [:]
     var dataModels: [DataModel] = []
     /// Things in the project that the built app will be missing.
@@ -50,6 +59,8 @@ public struct Project: Equatable, Sendable {
     public var extensions: [Project] = []
     /// Makes the app save what it prints to a file, because Xphone can't see another app's messages.
     public var keepsLog = false
+    /// Uses the project's Debug settings instead of the Release ones.
+    public private(set) var isDebug = false
     /// The library's public header folder, and the folder its own files go in, if it has any.
     var publicHeaders: URL?
     var resourceBundle: String?
@@ -91,17 +102,17 @@ public struct Project: Equatable, Sendable {
 
     // MARK: Reading
 
-    public static func read(_ folder: URL, name: String? = nil) throws -> Project {
+    public static func read(_ folder: URL, name: String? = nil, debug: Bool = false) throws -> Project {
         let root = folder.standardizedFileURL.resolvingSymlinksInPath()
         var project: Project
-        if let (file, xcode) = try xcodeProject(in: root) {
+        if let (file, xcode) = try xcodeProject(in: root, debug: debug) {
             let base = file.deletingLastPathComponent()
             project = try Project(xcode, root: base)
             var products = xcode.packageProducts, frameworks: Set<String> = []
 
             func add(frameworks ids: [String]) throws {
                 for id in ids where frameworks.insert(id).inserted {
-                    let target = try XcodeProject(file, target: id)
+                    let target = try XcodeProject(file, target: id, debug: debug)
                     try add(frameworks: target.frameworkTargets)
                     var library = try Project(target, root: base)
                     library.kind = .library
@@ -112,7 +123,7 @@ public struct Project: Equatable, Sendable {
             }
             try add(frameworks: xcode.frameworkTargets)
             for id in xcode.extensionTargets {
-                let target = try XcodeProject(file, target: id)
+                let target = try XcodeProject(file, target: id, debug: debug)
                 try add(frameworks: target.frameworkTargets)
                 products += target.packageProducts
                 var part = try Project(target, root: base)
@@ -121,20 +132,31 @@ public struct Project: Equatable, Sendable {
                 project.extensions.append(part)
             }
             if !products.isEmpty {
-                project.libraries = try PackageStore(project: root)
-                    .modules(for: products, from: xcode.packages, deploymentTarget: project.deploymentTarget) + project.libraries
+                var modules = try PackageStore(project: root)
+                    .modules(for: products, from: xcode.packages, deploymentTarget: project.deploymentTarget)
+                if debug { for index in modules.indices { modules[index].defineDebug() } }
+                project.libraries = modules + project.libraries
             }
         } else {
             let name = name ?? root.lastPathComponent
             project = Project(name: name, displayName: name, bundleIdentifier: defaultIdentifier(for: name),
                               deploymentTarget: defaultDeploymentTarget)
             try project.add(folder: root, excluding: [])
+            if debug { project.defineDebug() }
         }
+        project.isDebug = debug
+        for index in project.libraries.indices { project.libraries[index].isDebug = debug }
+        for index in project.extensions.indices { project.extensions[index].isDebug = debug }
         project.headerFolders = try headerFolders(in: root)
         guard !project.swiftFiles.isEmpty || !project.nativeFiles.isEmpty else { throw BuildError.noSourceFiles }
         guard try project.hasEntryPoint() else { throw BuildError.noEntryPoint }
         project.warnings += (project.libraries + project.extensions).flatMap { part in part.warnings.map { "\(part.name): \($0)" } }
         return project
+    }
+
+    private mutating func defineDebug() {
+        swiftFlags += ["-D", "DEBUG"]
+        clangFlags += ["-D", "DEBUG=1"]
     }
 
     /// One target of a Swift package.
@@ -153,7 +175,7 @@ public struct Project: Equatable, Sendable {
             let url = try scope.resolve(source, from: scope.relative(root))
             if scope.isFolder(url) { try add(folder: url, excluding: excluded) } else { try add(file: url, relative: source) }
         }
-        resources = []; generated = [:]; warnings = []; imageNames = []; colors = [:]; infoPlist = nil; icon = nil
+        resources = []; generated = [:]; warnings = []; imageNames = []; darkImages = []; drawings = []; colors = [:]; infoPlist = nil; icon = nil
         for (path, isCopied) in target.resources {
             let url = try scope.resolve(path, from: scope.relative(root))
             if isCopied || !scope.isFolder(url) || url.pathExtension == "xcassets" {
@@ -163,7 +185,7 @@ public struct Project: Equatable, Sendable {
                 var inner = self
                 inner.swiftFiles = []; inner.nativeFiles = []
                 try inner.add(folder: url, excluding: excluded)
-                resources = inner.resources; generated = inner.generated; imageNames = inner.imageNames; colors = inner.colors
+                resources = inner.resources; generated = inner.generated; imageNames = inner.imageNames; drawings = inner.drawings; colors = inner.colors
             }
         }
         if !target.resources.isEmpty { resourceBundle = "\(manifest.name)_\(target.name).bundle" }
@@ -234,11 +256,11 @@ public struct Project: Equatable, Sendable {
     }
 
     /// The chosen app, read from its project file. Nil if the folder has no project file.
-    static func xcodeProject(in folder: URL) throws -> (file: URL, project: XcodeProject)? {
+    static func xcodeProject(in folder: URL, debug: Bool = false) throws -> (file: URL, project: XcodeProject)? {
         let root = FileScope(folder).root
         if let app = try chosenApp(in: root) {
             let file = root.appendingPathComponent(app.file)
-            return (file, try XcodeProject(file, app: app.name))
+            return (file, try XcodeProject(file, app: app.name, debug: debug))
         }
         // Reading it says what is wrong with it.
         return try projectFiles(in: root).first.map { ($0, try XcodeProject($0)) }
@@ -267,6 +289,11 @@ public struct Project: Equatable, Sendable {
         version = xcode.setting("MARKETING_VERSION") ?? version
         buildNumber = xcode.setting("CURRENT_PROJECT_VERSION") ?? buildNumber
         warnings = xcode.warnings
+        accentColor = xcode.setting("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME") ?? accentColor
+        let entitlements = xcode.entitlements
+        if !entitlements.isEmpty {
+            warnings.append("Capabilities must be added by your installer when it signs the app: \(entitlements.joined(separator: ", ")).")
+        }
         frameworks = xcode.frameworks
         if let path = xcode.setting("INFOPLIST_FILE") {
             let file = root.appendingPathComponent(path)
@@ -349,15 +376,16 @@ public struct Project: Equatable, Sendable {
             let catalog = try AssetCatalog(file)
             icon = icon ?? catalog.icon
             catalog.images.forEach { add($0.source, as: $0.path, from: path) }
+            drawings += catalog.drawings
+            darkImages += catalog.darkNames
             imageNames += catalog.imageNames
             colors.merge(catalog.colors) { first, _ in first }
-            warnings += catalog.skipped.map { "\(path)/\($0) was left out: only PNG and JPEG pictures, icons and colours can be used." }
+            warnings += catalog.skipped.map { "\(path)/\($0) was left out: it has no picture that Xphone can use, such as PNG, JPEG or PDF." }
         } else if ext == "xcdatamodeld" {
             dataModels.append(try DataModel(file))
         } else if ext == "xcstrings" {
-            for (language, text) in try StringCatalog.translations(Data(contentsOf: file)) {
-                generated["\(language).lproj/\(file.deletingPathExtension().lastPathComponent).strings"] = text
-            }
+            let table = file.deletingPathExtension().lastPathComponent
+            for (path, text) in try StringCatalog.files(Data(contentsOf: file), table: table) { generated[path] = text }
         } else if ext == "swift" {
             if name != "Package.swift", !swiftFiles.contains(file) { swiftFiles.append(file) }
         } else if Self.nativeExtensions.contains(ext) {
@@ -424,25 +452,5 @@ public struct Project: Equatable, Sendable {
     static func identifier(from name: String) -> String {
         let result = String(name.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "_" })
         return result.first?.isNumber == true ? "_" + result : result
-    }
-}
-
-/// Turns Xcode's string catalogs into the older `.strings` files, which need no compiling.
-enum StringCatalog {
-    private struct Catalog: Decodable {
-        struct Entry: Decodable { let localizations: [String: Localization]? }
-        struct Localization: Decodable { let stringUnit: Unit? }
-        struct Unit: Decodable { let value: String }
-        let strings: [String: Entry]
-    }
-
-    static func translations(_ data: Data) throws -> [String: Data] {
-        var result: [String: [String: String]] = [:]
-        for (key, entry) in try JSONDecoder().decode(Catalog.self, from: data).strings {
-            for (language, text) in entry.localizations ?? [:] {
-                if let value = text.stringUnit?.value { result[language, default: [:]][key] = value }
-            }
-        }
-        return try result.mapValues { try PropertyListSerialization.data(fromPropertyList: $0, format: .xml, options: 0) }
     }
 }

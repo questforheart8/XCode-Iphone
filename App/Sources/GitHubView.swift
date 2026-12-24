@@ -85,6 +85,7 @@ struct GitHubView: View {
                         Button(item.name) { run("Merging") { _ = try await sync.merge(item.name) } }
                     }
                 }
+                NavigationLink("History") { HistoryView(workspace: workspace) }
                 if let link = pullRequestPage { Link("Open a pull request", destination: link) }
             }
         }

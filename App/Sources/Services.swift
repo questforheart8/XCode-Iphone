@@ -43,6 +43,23 @@ enum Live {
         return .init(device: "iOS \(UIDevice.current.systemVersion), \(model), Xphone \(app)")
     }
 
+    /// A PDF's first page as a PNG at some scale, or another picture as a PNG in its own size.
+    static func draw(_ file: URL, _ scale: Int?) -> Data? {
+        guard let scale else { return UIImage(contentsOfFile: file.path)?.pngData() }
+        guard let page = CGPDFDocument(file as CFURL)?.page(at: 1) else { return nil }
+        let box = page.getBoxRect(.cropBox), format = UIGraphicsImageRendererFormat()
+        guard box.width > 0, box.height > 0 else { return nil }
+        format.scale = CGFloat(scale)
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: box.size, format: format).pngData { context in
+            // PDFs count from the bottom, and pictures from the top.
+            context.cgContext.translateBy(x: 0, y: box.height)
+            context.cgContext.scaleBy(x: 1, y: -1)
+            context.cgContext.translateBy(x: -box.minX, y: -box.minY)
+            context.cgContext.drawPDFPage(page)
+        }
+    }
+
     /// A square picture without transparency, as app icons must be.
     static func squarePNG(_ image: UIImage, _ side: Int) -> Data? {
         let format = UIGraphicsImageRendererFormat()
@@ -137,15 +154,15 @@ final class CompilerService: @unchecked Sendable {
 
     func removeSDK() async throws { try await run { try self.store.remove() } }
 
-    func build(_ folder: URL, name: String, keepsLog: Bool, stop: StopFlag,
+    func build(_ folder: URL, name: String, debug: Bool, keepsLog: Bool, stop: StopFlag,
                progress: @escaping (String) -> Void) async throws -> (Builder.Output, [String]) {
         try await run {
-            var project = try Project.read(folder)
+            var project = try Project.read(folder, debug: debug)
             project.keepsLog = keepsLog
             let work = FileManager.default.temporaryDirectory.appendingPathComponent("Build/" + name)
-            let builder = Builder(compiler: try self.compiler(), layout: try self.store.layout()) { file, side in
+            let builder = Builder(compiler: try self.compiler(), layout: try self.store.layout(), resizeIcon: { file, side in
                 UIImage(contentsOfFile: file.path).flatMap { Live.squarePNG($0, side) }
-            }
+            }, draw: Live.draw)
             let output = try builder.build(project, in: work, isCancelled: { stop.isSet }) { step in
                 Self.note("\(step) (\(name))")
                 progress(step)

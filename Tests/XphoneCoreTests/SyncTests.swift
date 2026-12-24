@@ -30,6 +30,26 @@ final class SyncTests: FolderTestCase {
         await assertThrows(GitHubSync.SyncError.nothingToPush) { try await self.sync.push(message: "Again") }
     }
 
+    func testHistory() async throws {
+        try await start()
+        try write("App.swift", "two")
+        try await sync.push(message: "Change it\n\nMore")
+        let versions = try await sync.history()
+        XCTAssertEqual(versions.map(\.title), ["Change it", ""])
+        XCTAssertEqual(versions[0].id, sync.syncedVersion)
+        XCTAssertEqual(versions[0].date, Date(timeIntervalSince1970: 1_767_225_600))
+        let files = try await sync.files(of: versions[0].id)
+        XCTAssertEqual(files, [.init(path: "App.swift", status: "modified", patch: "+ x")])
+    }
+
+    func testIgnoreRules() async throws {
+        try await start()
+        try write(".gitignore", "*.log\n!keep.log\n/out/\nbuild[0-9]\n**/tmp\ndocs/**/x\n\\#a\n")
+        try write("Sub/.gitignore", "/local\n*.gen\n!*.log\n")
+        for path in ["a.log", "keep.log", "build1", "buildx", "a/tmp/y", "docs/1/2/x", "#a", "Sub/local", "Sub/In/local", "Sub/b.gen", "c.gen", "Sub/d.log", "out/z", "In/out/z"] { try write(path) }
+        XCTAssertEqual(try sync.status().added.sorted(), ["In/out/z", "Sub/.gitignore", "Sub/In/local", "Sub/d.log", "buildx", "c.gen", "keep.log"])
+    }
+
     func testSeeingAndUndoingChanges() async throws {
         try await start()
         try write("App.swift", "one\ntwo\n")

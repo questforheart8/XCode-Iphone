@@ -6,6 +6,8 @@ import XphoneCore
 @MainActor
 final class EditorDocument: ObservableObject {
     static let saveAll = Notification.Name("XphoneSaveAll"), reloadAll = Notification.Name("XphoneReloadAll")
+    /// One editor saved, and another one may show the same file.
+    private static let didSave = Notification.Name("XphoneDidSave")
 
     let url: URL
     @Published private(set) var problem: String?
@@ -19,7 +21,7 @@ final class EditorDocument: ObservableObject {
         (self.url, scope) = (url, FileScope(project))
         load()
         let work: [(Notification.Name, @MainActor (EditorDocument) -> Void)] = [
-            (Self.saveAll, { $0.save() }), (Self.reloadAll, { $0.load() }),
+            (Self.saveAll, { $0.save() }), (Self.reloadAll, { $0.load() }), (Self.didSave, { $0.load() }),
             (UIApplication.willResignActiveNotification, { $0.save() }), (UIApplication.didBecomeActiveNotification, { $0.load() }),
         ]
         for (name, work) in work {
@@ -45,6 +47,14 @@ final class EditorDocument: ObservableObject {
         }
     }
 
+    /// Takes a text made by a command, such as tidying up, and shows it.
+    func replace(with new: String) {
+        guard new != text else { return }
+        text = new
+        version += 1
+        save()
+    }
+
     func change(to new: String) {
         text = new
         saving?.cancel()
@@ -62,6 +72,7 @@ final class EditorDocument: ObservableObject {
             guard FileManager.default.fileExists(atPath: url.path) else { throw FileScope.ScopeError.missing(scope.relative(url)) }
             try scope.write(text, to: url)
             (saved, problem) = (text, nil)
+            NotificationCenter.default.post(name: Self.didSave, object: nil)
         } catch {
             problem = error.localizedDescription
         }
@@ -73,13 +84,22 @@ struct EditorView: View {
     @ObservedObject var workspace: Workspace
     @AppStorage("fontSize") private var fontSize = 13.0
     @State private var jump: Jump?
-    private let url: URL
+    @State private var asked: Asked?
+    @State private var newName = ""
+    @State private var uses = CodeTools.Uses()
+    @State private var isRenaming = false
+    @State private var note: String?
+    private let url: URL, isPane: Bool
 
     struct Jump: Equatable { let line: Int, id: UUID }
+    /// A name whose definitions are being shown.
+    private struct Asked: Identifiable { let name: String, places: [FileScope.Match]; var id: String { name } }
 
-    init(_ url: URL, workspace: Workspace, line: Int? = nil) {
+    /// `isPane` is for an editor beside others, which has its buttons in a bar of its own.
+    init(_ url: URL, workspace: Workspace, line: Int? = nil, isPane: Bool = false) {
         self.url = url
         self.workspace = workspace
+        self.isPane = isPane
         _document = StateObject(wrappedValue: EditorDocument(url, in: workspace.folder))
         _jump = State(initialValue: line.map { Jump(line: $0, id: UUID()) })
     }
@@ -92,29 +112,76 @@ struct EditorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if isPane {
+                HStack(spacing: 16) { Text(url.lastPathComponent).font(.footnote).lineLimit(1); Spacer(); tools }.padding(.horizontal).padding(.vertical, 6).background(.bar)
+            }
             if let problem = document.problem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).padding(8).frame(maxWidth: .infinity).background(.yellow.opacity(0.3))
             }
-            CodeEditor(document: document, version: document.version, fontSize: fontSize, issues: issues, completion: workspace.completion, jump: jump)
+            CodeEditor(document: document, version: document.version, fontSize: fontSize, issues: issues, completion: workspace.completion, jump: jump,
+                       onDefinition: showDefinition, onRename: askForName)
                 .ignoresSafeArea(.container, edges: .bottom)
         }
-        .navigationTitle(url.lastPathComponent)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Menu {
-                    let places = outline
-                    if places.isEmpty { Text("Nothing to jump to") }
-                    ForEach(places, id: \.line) { place in
-                        Button(place.text) { jump = Jump(line: place.line, id: UUID()) }
-                    }
-                } label: { Label("Outline", systemImage: "list.bullet.indent") }
-                Button { NotificationCenter.default.post(name: CodeTextView.find, object: nil) } label: { Label("Find", systemImage: "magnifyingglass") }
-                BuildButton(workspace: workspace)
-            }
+        .modifier(PageBar(title: isPane ? nil : url.lastPathComponent) { tools; BuildButton(workspace: workspace) })
+        .sheet(item: $asked) { asked in DefinitionView(name: asked.name, places: asked.places, workspace: workspace) }
+        .alert("Rename \(renamed)", isPresented: $isRenaming) {
+            TextField("New name", text: $newName).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Rename", action: rename)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\(uses.places) places in \(uses.files) files. Everything with this name changes, even if it belongs to something else.")
         }
+        .alert("Nothing found", isPresented: .init(get: { note != nil }, set: { if !$0 { note = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(note ?? "") }
         .onDisappear { document.save() }
         .task { await workspace.loadCompletion() }
+    }
+
+    @ViewBuilder private var tools: some View {
+        Menu {
+            let places = outline
+            if places.isEmpty { Text("Nothing to jump to") }
+            ForEach(places, id: \.line) { place in
+                Button(place.text) { jump = Jump(line: place.line, id: UUID()) }
+            }
+        } label: { Label("Outline", systemImage: "list.bullet.indent") }
+        Menu {
+            Button { NotificationCenter.default.post(name: CodeTextView.find, object: url) } label: { Label("Find and replace", systemImage: "magnifyingglass") }
+            Button { document.replace(with: CodeTools.indented(document.text, fileExtension: url.pathExtension)) } label: { Label("Tidy the indentation", systemImage: "text.alignleft") }
+                .disabled(!Highlighter.canColor(url.pathExtension))
+        } label: { Label("Edit", systemImage: "wand.and.stars") }
+    }
+
+    // MARK: Names
+
+    @State private var renamed = ""
+
+    private func showDefinition(_ name: String) {
+        NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
+        let folder = workspace.folder
+        Task {
+            let places = await Task.detached { CodeTools.definitions(of: name, in: folder) }.value
+            if places.isEmpty {
+                note = "\(name) isn't declared in this project. It may come from Apple's SDK or a package."
+            } else if places.count == 1, places[0].path == workspace.scope.relative(url.resolvingSymlinksInPath()) {
+                jump = Jump(line: places[0].line, id: UUID())
+            } else { asked = Asked(name: name, places: places) }
+        }
+    }
+
+    private func askForName(_ name: String) {
+        NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
+        let folder = workspace.folder
+        Task {
+            uses = await Task.detached { CodeTools.uses(of: name, in: folder) }.value
+            (renamed, newName, isRenaming) = (name, name, true)
+        }
+    }
+
+    private func rename() {
+        workspace.app.attempt { try CodeTools.rename(renamed, to: newName, in: workspace.folder) }
+        NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
     }
 
     /// Types, functions and `MARK` comments, with their lines.
@@ -124,6 +191,48 @@ struct EditorView: View {
             guard line.range(of: pattern, options: .regularExpression) != nil else { return nil }
             return (index + 1, String(line.replacingOccurrences(of: "{", with: "").trimmingCharacters(in: .whitespaces).prefix(60)))
         }
+    }
+}
+
+/// A title and buttons at the top of the screen, for an editor that has the screen to itself.
+private struct PageBar<Buttons: View>: ViewModifier {
+    let title: String?
+    @ViewBuilder let buttons: () -> Buttons
+    func body(content: Content) -> some View {
+        if let title {
+            content.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItemGroup(placement: .navigationBarTrailing) { buttons() } }
+        } else { content }
+    }
+}
+
+/// The places that declare a name.
+private struct DefinitionView: View {
+    let name: String, places: [FileScope.Match], workspace: Workspace
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if places.count == 1 { editor(places[0]) } else {
+                    List(Array(places.enumerated()), id: \.offset) { _, place in
+                        NavigationLink { editor(place) } label: {
+                            VStack(alignment: .leading) {
+                                Text(place.text).font(.system(.footnote, design: .monospaced)).lineLimit(2)
+                                Text("\(place.path), line \(place.line)").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .navigationTitle(name)
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+
+    private func editor(_ place: FileScope.Match) -> some View {
+        EditorView(workspace.scope.root.appendingPathComponent(place.path), workspace: workspace, line: place.line)
     }
 }
 
@@ -140,6 +249,7 @@ struct BuildButton: View {
 
 struct CodeEditor: UIViewRepresentable {
     let document: EditorDocument, version: Int, fontSize: Double, issues: [Int: Diagnostic], completion: CompletionIndex, jump: EditorView.Jump?
+    let onDefinition: (String) -> Void, onRename: (String) -> Void
 
     func makeUIView(context: Context) -> CodeTextView {
         let view = CodeTextView(fileExtension: document.url.pathExtension)
@@ -151,6 +261,7 @@ struct CodeEditor: UIViewRepresentable {
         view.fontSize = fontSize
         view.completion = completion
         view.issues = issues
+        (view.onDefinition, view.onRename, view.url) = (onDefinition, onRename, document.url)
         if context.coordinator.version != version {
             context.coordinator.version = version
             view.replaceText(document.text)
@@ -171,6 +282,8 @@ final class CodeTextView: UITextView, UITextViewDelegate {
     static let find = Notification.Name("XphoneFind")
 
     var onChange: (String) -> Void = { _ in }
+    var onDefinition: (String) -> Void = { _ in }, onRename: (String) -> Void = { _ in }
+    var url: URL?
     var completion = CompletionIndex()
     var fontSize = 0.0 { didSet { if fontSize != oldValue { applyFont() } } }
     var issues: [Int: Diagnostic] = [:] { didSet { if issues != oldValue { gutter.setNeedsDisplay() } } }
@@ -210,12 +323,12 @@ final class CodeTextView: UITextView, UITextViewDelegate {
         gutter.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapGutter)))
         addSubview(gutter)
         inputAccessoryView = makeKeys()
-        NotificationCenter.default.addObserver(self, selector: #selector(openFind), name: Self.find, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(openFind(_:)), name: Self.find, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    @objc private func openFind() { if window != nil { findInteraction?.presentFindNavigator(showingReplace: true) } }
+    @objc private func openFind(_ note: Notification) { if window != nil, note.object as? URL == url { findInteraction?.presentFindNavigator(showingReplace: true) } }
 
     // MARK: Text
 
@@ -259,6 +372,16 @@ final class CodeTextView: UITextView, UITextViewDelegate {
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) { updateSuggestions() }
+
+    /// Adds two commands to the menu that a selected or touched word gets.
+    func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
+        guard Highlighter.canColor(fileExtension), let name = CodeTools.word(at: range.location, in: text) else { return nil }
+        let own = [
+            UIAction(title: "Go to definition", image: nil) { [weak self] _ in self?.onDefinition(name) },
+            UIAction(title: "Rename everywhere", image: nil) { [weak self] _ in self?.onRename(name) },
+        ]
+        return UIMenu(children: own + suggestedActions)
+    }
 
     /// Keeps the indentation on a new line, adds a step after `{`, and takes one away for `}`.
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText new: String) -> Bool {

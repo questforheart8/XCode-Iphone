@@ -37,6 +37,21 @@ final class ProjectEditorTests: FolderTestCase {
         try write("Code/App.swift", "@main struct A {}")
     }
 
+    func testDebugAndCapabilities() throws {
+        try write("Cat.xcodeproj/project.pbxproj", old
+            .replacingOccurrences(of: "MARKETING_VERSION = 1.0;", with: "MARKETING_VERSION = 1.0; SWIFT_ACTIVE_COMPILATION_CONDITIONS = \"DEBUG LOCAL\";")
+            .replacingOccurrences(of: "SDKROOT = iphoneos;", with: "SDKROOT = iphoneos; CODE_SIGN_ENTITLEMENTS = Cat.entitlements;"))
+        try write("Cat.entitlements", "<plist version=\"1.0\"><dict><key>com.apple.security.application-groups</key><array/><key>aps-environment</key><string>x</string></dict></plist>")
+        let release = try Project.read(folder), debug = try Project.read(folder, debug: true)
+        XCTAssertEqual([release.version, debug.version], ["1.0; }", "1.0"])
+        XCTAssertFalse(release.swiftFlags.contains("DEBUG"))
+        XCTAssertTrue(debug.swiftFlags.contains("LOCAL") && debug.swiftFlags.contains("DEBUG"))
+        XCTAssertEqual(release.warnings, ["Capabilities must be added by your installer when it signs the app: application-groups, aps-environment."])
+        let compiler = FakeCompiler()
+        _ = try Builder(compiler: compiler, layout: layout).build(debug, in: root.appendingPathComponent("work"))
+        XCTAssertTrue(compiler.swiftCalls[0].contains("-assert-config"))
+    }
+
     func testSettings() throws {
         var editor = try XCTUnwrap(ProjectEditor(folder))
         try editor.set(["MARKETING_VERSION": "2.5", "INFOPLIST_KEY_CFBundleDisplayName": "My \"Cat\"", "PRODUCT_BUNDLE_IDENTIFIER": "com.me.cat"])

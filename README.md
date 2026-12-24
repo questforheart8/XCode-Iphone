@@ -6,9 +6,9 @@ It has a project browser, a code editor, a terminal, and two-way syncing with Gi
 
 ## Status
 
-- **Tested on Linux, with the same compiler version:** reading Xcode projects and XcodeGen's `project.yml`, locked package versions, showing and undoing changes, compiling and linking, packages, frameworks, extensions, the IPA, the terminal, and syncing against a stand-in for GitHub.
+- **Tested on Linux, with the same compiler version:** reading Xcode projects and XcodeGen's `project.yml`, locked package versions, showing and undoing changes, commit history, finding and renaming names, tidying indentation, debug settings, compiling and linking, packages, frameworks, extensions, the IPA, the terminal, and syncing against a stand-in for GitHub.
 - **Written, never compiled or run:** the app's screens in `App/`, and the compiler running inside an app.
-- **Never tried with Apple's real iOS SDK:** SwiftUI, asset colours and Core Data.
+- **Never tried with Apple's real iOS SDK:** SwiftUI, asset colours, Dark Mode pictures, the accent colour, plural forms and Core Data.
 
 ## What it needs
 
@@ -18,7 +18,7 @@ It has a project browser, a code editor, a terminal, and two-way syncing with Gi
 
 ## What it can't build
 
-Storyboards, xib files, Metal shaders, Core ML models, SwiftData and other code that needs Swift macros (`@Observable`, `@Entry` and `#Preview` do work), ready-made binary frameworks, and build scripts. Projects must be for iPhone or iPad.
+Storyboards, xib files, SVG pictures, Icon Composer icons, Metal shaders, Core ML models, SwiftData and other code that needs Swift macros (`@Observable`, `@Entry` and `#Preview` do work), ready-made binary frameworks, and build scripts. Projects must be for iPhone or iPad.
 
 ## Layout
 
