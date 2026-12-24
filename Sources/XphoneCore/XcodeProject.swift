@@ -31,8 +31,10 @@ struct XcodeProject {
     /// Every package the project mentions.
     private(set) var packages: [PackageReference] = []
 
-    private typealias Object = [String: Any]
-    private let objects: [String: Object]
+    typealias Object = [String: Any]
+    /// Everything in the project file, by id.
+    let objects: [String: Object]
+    let projectID: String, targetID: String
     private var parents: [String: String] = [:]
     private let root: URL
 
@@ -48,14 +50,27 @@ struct XcodeProject {
         self.objects = objects
 
         let project = objects[rootID] ?? [:]
+        projectID = rootID
         let targetIDs = project["targets"] as? [String] ?? []
-        let apps = targetIDs.compactMap { objects[$0] }.filter { Self.product($0) == "application" }
-        guard let target = wanted.map({ objects[$0] ?? [:] })
-                ?? apps.first(where: { Self.isForIPhone($0, project, objects) }) ?? apps.first else {
-            throw ReadError.noAppTarget
-        }
+        let apps = targetIDs.filter { objects[$0].map(Self.product) == "application" }
+        guard let id = wanted ?? apps.first(where: { Self.isForIPhone(objects[$0]!, project, objects) }) ?? apps.first,
+              let target = objects[id] else { throw ReadError.noAppTarget }
+        targetID = id
         targetName = target["name"] as? String ?? "App"
-        settings = Self.settings(project, objects).merging(Self.settings(target, objects)) { $1 }
+        for (id, object) in objects {
+            for child in object["children"] as? [String] ?? [] { parents[child] = id }
+        }
+        // Later ones win: the project's settings file, the project, the target's settings file, the target.
+        var all: [String: String] = [:]
+        for owner in [project, target] {
+            let configuration = Self.configuration(owner, objects)
+            if let id = configuration["baseConfigurationReference"] as? String,
+               let file = Self.url(of: id, objects, parents, root) {
+                all.merge(Self.settingsFile(file)) { $1 }
+            }
+            all.merge(Self.settings(owner, objects)) { $1 }
+        }
+        settings = all
         for id in target["dependencies"] as? [String] ?? [] {
             guard let other = objects[id]?["target"] as? String, let object = objects[other] else { continue }
             switch Self.product(object) {
@@ -65,9 +80,6 @@ struct XcodeProject {
             }
         }
 
-        for (id, object) in objects {
-            for child in object["children"] as? [String] ?? [] { parents[child] = id }
-        }
         for id in target["buildPhases"] as? [String] ?? [] { read(phase: objects[id] ?? [:]) }
         for id in target["fileSystemSynchronizedGroups"] as? [String] ?? [] {
             guard let folder = url(of: id) else { continue }
@@ -140,7 +152,9 @@ struct XcodeProject {
         return url(of: id).map { [$0] } ?? []
     }
 
-    private func url(of id: String) -> URL? {
+    func url(of id: String) -> URL? { Self.url(of: id, objects, parents, root) }
+
+    private static func url(of id: String, _ objects: [String: Object], _ parents: [String: String], _ root: URL) -> URL? {
         var parts: [String] = [], current: String? = id, visited: Set<String> = []
         while let key = current, visited.insert(key).inserted, let object = objects[key] {
             let path = object["path"] as? String
@@ -156,11 +170,31 @@ struct XcodeProject {
         return parts.isEmpty ? nil : parts.reduce(root) { $0.appendingPathComponent($1) }.standardizedFileURL
     }
 
-    private static func settings(_ owner: Object, _ objects: [String: Object]) -> [String: String] {
+    /// Reads an `.xcconfig` file and the files it includes. Lines for one device or SDK only are skipped.
+    private static func settingsFile(_ file: URL, depth: Int = 0) -> [String: String] {
+        guard depth < 8, let text = try? String(contentsOf: file, encoding: .utf8) else { return [:] }
+        var result: [String: String] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let line = (line.range(of: "//").map { line[..<$0.lowerBound] } ?? line).trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#include") {
+                let name = line.split(separator: "\"").dropFirst().first.map(String.init) ?? ""
+                result.merge(settingsFile(file.deletingLastPathComponent().appendingPathComponent(name), depth: depth + 1)) { $1 }
+            } else if let equals = line.firstIndex(of: "=") {
+                let key = line[..<equals].trimmingCharacters(in: .whitespaces)
+                if !key.isEmpty, !key.contains("[") { result[key] = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces) }
+            }
+        }
+        return result
+    }
+
+    private static func configuration(_ owner: Object, _ objects: [String: Object]) -> Object {
         let list = objects[owner["buildConfigurationList"] as? String ?? ""] ?? [:]
         let all = (list["buildConfigurations"] as? [String] ?? []).compactMap { objects[$0] }
-        let chosen = all.first { $0["name"] as? String == "Release" } ?? all.first
-        return (chosen?["buildSettings"] as? Object ?? [:]).compactMapValues { value in
+        return all.first { $0["name"] as? String == "Release" } ?? all.first ?? [:]
+    }
+
+    private static func settings(_ owner: Object, _ objects: [String: Object]) -> [String: String] {
+        (configuration(owner, objects)["buildSettings"] as? Object ?? [:]).compactMapValues { value in
             value as? String ?? (value as? [String])?.joined(separator: " ")
         }
     }

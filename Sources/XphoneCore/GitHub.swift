@@ -2,6 +2,9 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 public typealias HTTP = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
@@ -38,6 +41,9 @@ public struct GitHubSync: Sendable {
 
     public struct Changes: Equatable, Sendable {
         public var added: [String] = [], changed: [String] = [], deleted: [String] = []
+        public init(added: [String] = [], changed: [String] = [], deleted: [String] = []) {
+            (self.added, self.changed, self.deleted) = (added, changed, deleted)
+        }
         public var isEmpty: Bool { added.isEmpty && changed.isEmpty && deleted.isEmpty }
     }
 
@@ -84,6 +90,17 @@ public struct GitHubSync: Sendable {
         let info: Repository = try await get("repos/\(owner)/\(repo)")
         try save(State(owner: owner, repo: repo, branch: info.default_branch))
     }
+
+    /// The repositories the token can open, newest changes first.
+    public func repositories() async throws -> [String] {
+        struct Repository: Decodable { let full_name: String }
+        let list: [Repository] = try await get("user/repos?sort=pushed&per_page=100")
+        return list.map(\.full_name)
+    }
+
+    /// GitHub's page for making a token, filled in with the rights Xphone needs. The person still picks the repositories.
+    public static let tokenPage = URL(string: "https://github.com/settings/personal-access-tokens/new?name=Xphone"
+        + "&description=Lets+Xphone+get+and+send+code&expires_in=90&contents=write&pull_requests=write")!
 
     static func parse(_ name: String) throws -> (String, String) {
         var text = name.trimmingCharacters(in: .whitespaces)
@@ -533,9 +550,17 @@ enum Glob {
     }
 }
 
-/// Git names files by SHA-1. Written here because Apple's version isn't available for the tests on Linux.
+/// Git names files by SHA-1. The slow version here is for the tests on Linux, which don't have Apple's fast one.
 enum SHA1 {
     static func hex(_ data: Data) -> String {
+        #if canImport(CryptoKit)
+        return Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        #else
+        return slowHex(data)
+        #endif
+    }
+
+    static func slowHex(_ data: Data) -> String {
         var state: [UInt32] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0]
         var bytes = [UInt8](data)
         let bits = UInt64(bytes.count) * 8
