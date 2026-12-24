@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/swift/libswiftCore.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ '_$sBOWV', '_$sBbWV', '_$sSS6appendyySSF', '_$sSiN', '_$sSis23CustomStringConvertiblesWP', '_$sSzMp', '_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ', '_$ss11CommandLineO4argcs5Int32VvgZ', '_$ss11_StringGutsV16_slowWithCStringyxxSPys4Int8VGKXEKlF', '_$ss11_StringGutsV4growyySiF', '_$ss23CustomStringConvertibleP11descriptionSSvgTj', '_$ss23_ContiguousArrayStorageCMn', '__swiftEmptyArrayStorage', '_swift_allocObject', '_swift_allocateGenericValueMetadata', '_swift_beginAccess', '_swift_bridgeObjectRelease', '_swift_bridgeObjectRetain', '_swift_endAccess', '_swift_getGenericMetadata', '_swift_getObjectType', '_swift_getTypeByMangledNameInContext', '_swift_isUniquelyReferenced_nonNull_native', '_swift_retain', '_swift_unknownObjectRelease', '_swift_unknownObjectRetain' ]
+...

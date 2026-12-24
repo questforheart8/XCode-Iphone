@@ -1,0 +1,6 @@
+module MiniUIKit [system] {
+  header "MiniUIKit.h"
+  link framework "UIKit"
+  link framework "Foundation"
+  export *
+}

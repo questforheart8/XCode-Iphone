@@ -1,0 +1,8 @@
+.build/
+.toolchain/
+*.xcodeproj
+*.ipa
+*.dylib
+*.sdk
+*.xip
+.DS_Store

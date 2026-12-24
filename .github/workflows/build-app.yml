@@ -1,0 +1,13 @@
+name: Build Xphone
+on: workflow_dispatch
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: brew install xcodegen
+      - run: scripts/build-app.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: Xphone-unsigned, path: .build/ipa/Xphone.ipa, if-no-files-found: error }

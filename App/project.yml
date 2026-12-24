@@ -1,0 +1,23 @@
+# XcodeGen spec. scripts/build-app.sh turns it into an Xcode project.
+name: Xphone
+options: { bundleIdPrefix: com.xphone, deploymentTarget: { iOS: "16.0" } }
+packages: { XphoneCore: { path: .. } }
+targets:
+  Xphone:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    dependencies:
+      - package: XphoneCore
+      - framework: ../.toolchain/engine/libXToolCompilerEngine.dylib
+        embed: true
+        link: false
+        codeSign: false
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.xphone.app
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      MARKETING_VERSION: "0.1"
+      CURRENT_PROJECT_VERSION: "1"
+      SWIFT_VERSION: "5.0"
+      ENABLE_BITCODE: NO
