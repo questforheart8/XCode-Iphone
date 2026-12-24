@@ -1,13 +1,49 @@
 name: Build Xphone
+# Only by hand, so that pushes never start a build.
 on: workflow_dispatch
 permissions: { contents: read }
 jobs:
-  build:
-    runs-on: macos-26
+  swift-folder:
+    runs-on: ubuntu-24.04
+    container: swift:6.3.2-noble
     timeout-minutes: 30
     steps:
+      - run: apt-get update && apt-get install -y python3 git unzip lld-18
       - uses: actions/checkout@v5
+      - run: swift test
+      - run: scripts/prepare-proof.sh "$(dirname "$(readlink -f "$(command -v swiftc)")")" .toolchain/proof
+      - name: Build the examples without Apple files
+        run: |
+          swift build --product xphone
+          for name in HelloXphone Everything; do
+            .build/debug/xphone build --proof Examples/$name /tmp/$name "$(dirname "$(readlink -f "$(command -v swiftc)")")" /usr/lib/llvm-18/bin/ld64.lld .toolchain/proof
+          done
+      - run: tar -czf swift.tar.gz -C .toolchain/proof swift
+      - uses: actions/upload-artifact@v4
+        with: { name: swift-folder, path: swift.tar.gz, if-no-files-found: error }
+  app:
+    needs: swift-folder
+    runs-on: macos-26
+    timeout-minutes: 45
+    env: { DEVELOPER_DIR: /Applications/Xcode_26.5.app }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: { name: swift-folder }
+      - run: mkdir -p .toolchain && tar -xzf swift.tar.gz -C .toolchain
       - run: brew install xcodegen
       - run: scripts/build-app.sh
       - uses: actions/upload-artifact@v4
         with: { name: Xphone-unsigned, path: .build/ipa/Xphone.ipa, if-no-files-found: error }
+  real-sdk:
+    needs: swift-folder
+    runs-on: macos-26
+    timeout-minutes: 60
+    env: { DEVELOPER_DIR: /Applications/Xcode_26.5.app }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: { name: swift-folder }
+      - run: mkdir -p .toolchain && tar -xzf swift.tar.gz -C .toolchain
+      - run: brew install lld
+      - run: scripts/check-sdk.sh "$(brew --prefix lld)/bin/ld64.lld"
