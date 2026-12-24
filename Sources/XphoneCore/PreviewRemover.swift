@@ -41,7 +41,7 @@ enum PreviewRemover {
     }
 
     /// If a comment or string starts here, the place after it.
-    private static func skipText(_ text: [Character], _ start: Int) -> Int? {
+    static func skipText(_ text: [Character], _ start: Int) -> Int? {
         if matches(text, start, "//") {
             return text[start...].firstIndex(where: \.isNewline) ?? text.count
         }
@@ -54,12 +54,28 @@ enum PreviewRemover {
             }
             return index
         }
-        guard text[start] == "\"" else { return nil }
-        let quote = matches(text, start, "\"\"\"") ? "\"\"\"" : "\""
-        var index = start + quote.count
+        // `#"raw text"#` can hold quotes and backslashes.
+        var hashes = 0
+        while start + hashes < text.count, text[start + hashes] == "#" { hashes += 1 }
+        let open = start + hashes, marks = String(repeating: "#", count: hashes)
+        guard open < text.count, text[open] == "\"" else { return nil }
+        let quote = matches(text, open, "\"\"\"") ? "\"\"\"" : "\""
+        var index = open + quote.count
         while index < text.count {
-            if text[index] == "\\" { index += 2; continue }
-            if matches(text, index, quote) { return index + quote.count }
+            if matches(text, index, "\\" + marks) {
+                index += 1 + hashes
+                guard index < text.count, text[index] == "(" else { index += 1; continue }
+                // Code inside the text can have text of its own.
+                var depth = 0
+                repeat {
+                    if let next = skipText(text, index) { index = next; continue }
+                    if text[index] == "(" { depth += 1 }
+                    if text[index] == ")" { depth -= 1 }
+                    index += 1
+                } while index < text.count && depth > 0
+                continue
+            }
+            if matches(text, index, quote + marks) { return index + quote.count + hashes }
             if quote.count == 1, text[index].isNewline { return index }
             index += 1
         }

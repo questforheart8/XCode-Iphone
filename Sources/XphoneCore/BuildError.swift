@@ -60,9 +60,15 @@ public struct Diagnostic: Equatable, CustomStringConvertible, Sendable {
                 guard place.count >= 3, let column = Int(place[place.count - 1]),
                       let row = Int(place[place.count - 2]) else { return nil }
                 return Diagnostic(file: place.dropLast(2).joined(separator: ":"), line: row, column: column,
-                                  severity: severity, message: String(line[marker.upperBound...]))
+                                  severity: severity, message: explained(String(line[marker.upperBound...])))
             }
             return nil
         }
+    }
+
+    /// The compiler's own words for a macro that can't run would send people looking in the wrong place.
+    private static func explained(_ message: String) -> String {
+        guard message.contains("external macro implementation type") else { return message }
+        return message + ". Swift macros can't run on iPhone. Xphone only replaces @Observable, @Entry and #Preview."
     }
 }

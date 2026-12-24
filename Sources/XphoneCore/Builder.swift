@@ -133,15 +133,16 @@ public struct Builder {
         return made
     }
 
-    /// The Swift files to compile. Files with `#Preview` blocks are replaced by copies without them, and code that
-    /// Xcode would write itself is added.
+    /// The Swift files to compile. Files with `#Preview` blocks or macros are replaced by copies without them, and
+    /// code that Xcode would write itself is added.
     private func preparedSources(_ project: Project, in folder: URL, _ originals: inout [String: String]) throws -> [URL] {
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         var texts: [String] = []
+        let observable = Set(try project.swiftFiles.flatMap { MacroReplacer.observableClasses(in: try String(contentsOf: $0, encoding: .utf8)) })
         var sources = try project.swiftFiles.enumerated().map { index, file -> URL in
             let text = try String(contentsOf: file, encoding: .utf8)
-            let cleaned = PreviewRemover.clean(text)
+            let cleaned = MacroReplacer.clean(PreviewRemover.clean(text), observable: observable)
             texts.append(cleaned)
             guard cleaned != text else { return file }
             let copy = folder.appendingPathComponent("\(index)/\(file.lastPathComponent)")
@@ -155,6 +156,7 @@ public struct Builder {
                                              hasImageResource: (Double(project.deploymentTarget.split(separator: ".").first ?? "") ?? 0) >= 17) {
             extra.append(("XphoneAssets.swift", symbols))
         }
+        if !observable.isEmpty { extra.append(("XphoneObservation.swift", MacroReplacer.observationSupport)) }
         if let bundle = project.resourceBundle {
             extra.append(("XphoneBundle.swift", """
             import Foundation
