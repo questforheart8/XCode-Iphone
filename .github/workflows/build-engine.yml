@@ -1,6 +1,6 @@
 name: Build the compiler from source
 # Only by hand, and it builds no app. One run may not be enough: what was compiled is kept, and the next run goes on from there.
-# It has never been run. The result is only offered as a download. fetch-engine.sh must be pointed at it separately.
+# It has never been run. The result is only offered as a download. It must be put into Engine separately.
 on: workflow_dispatch
 permissions: { contents: read }
 jobs:

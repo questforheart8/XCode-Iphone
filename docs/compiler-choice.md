@@ -2,7 +2,7 @@
 
 **Choice:** Swift 6.3.2 with clang and LLD 21, built as one iOS library (`libXToolCompilerEngine.dylib`) and called as functions inside the app. iOS doesn't let an app start other programs, so running `swiftc` as a program isn't possible.
 
-The library comes from [xtool-iOS-port](https://github.com/cicada4ever/xtool-iOS-port), which is MIT licensed and has the build scripts. `scripts/fetch-engine.sh` downloads it, pinned by checksum.
+The library comes from [xtool-iOS-port](https://github.com/cicada4ever/xtool-iOS-port), which is MIT licensed and has the build scripts. A copy is in `Engine`, whose README says what was changed.
 
 ## What was checked in the library
 
@@ -28,5 +28,6 @@ It has not been run on an iPhone yet by this project.
 ## Known limits
 
 - The Apple iOS SDK can't be in this repository. Each person has to bring it from their own Xcode download.
-- A crash inside the compiler closes the whole app.
+- After a serious error inside the compiler, the app must be reopened before the next build. Running out of memory still closes the app.
+- Regex literals such as `/a+/`, and macros other than the ones Xphone replaces, need a compiler built with other settings.
 - After some linker failures, the app must be reopened before it can link again.

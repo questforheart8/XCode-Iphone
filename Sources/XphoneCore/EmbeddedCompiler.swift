@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 /// Runs the compiler inside this process, because iOS doesn't let an app start other programs.
-/// Uses the C functions exported by the engine library that `scripts/fetch-engine.sh` downloads.
+/// Uses the C functions exported by the library in `Engine`.
 /// Not safe to call from two threads at once: the compiler's messages are read by redirecting stderr.
 public final class EmbeddedCompiler: Compiler {
     private typealias Run = @convention(c) (Int32, UnsafePointer<UnsafePointer<CChar>?>?) -> Int32
@@ -36,7 +36,11 @@ public final class EmbeddedCompiler: Compiler {
         return result
     }
 
+    /// Shared, because the library can only be loaded once.
+    private static var hasStopped = false
+
     private func call(_ function: @escaping Run, _ arguments: [String]) throws -> ToolResult {
+        guard !Self.hasStopped else { throw BuildError.engineStopped("") }
         let log = FileManager.default.temporaryDirectory.appendingPathComponent("xphone-\(UUID().uuidString).log")
         defer { try? FileManager.default.removeItem(at: log) }
         let file = open(log.path, O_CREAT | O_TRUNC | O_WRONLY, 0o600)
@@ -47,19 +51,13 @@ public final class EmbeddedCompiler: Compiler {
         close(file)
 
         // Swift's type checker recurses deeply, and secondary threads get only 512 KB by default.
-        var code: Int32 = -1
-        let done = DispatchSemaphore(value: 0)
-        let thread = Thread {
+        let outcome = CrashGuard.run(stack: 16 << 20) {
             let strings = arguments.map { strdup($0) }
+            defer { strings.forEach { free($0) } }
             var argv = strings.map { $0.map { UnsafePointer($0) } }
             argv.append(nil)
-            code = argv.withUnsafeBufferPointer { function(Int32(arguments.count), $0.baseAddress) }
-            strings.forEach { free($0) }
-            done.signal()
+            return argv.withUnsafeBufferPointer { function(Int32(arguments.count), $0.baseAddress) }
         }
-        thread.stackSize = 16 << 20
-        thread.start()
-        done.wait()
 
         fflush(nil)
         if saved >= 0 {
@@ -67,6 +65,10 @@ public final class EmbeddedCompiler: Compiler {
             close(saved)
         }
         let text = (try? Data(contentsOf: log)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        guard case .finished(let code) = outcome else {
+            Self.hasStopped = true
+            throw BuildError.engineStopped(text)
+        }
         return ToolResult(exitCode: code, log: text)
     }
 }

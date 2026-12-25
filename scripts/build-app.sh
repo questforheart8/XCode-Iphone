@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f .toolchain/swift/iphoneos/Swift.swiftmodule/arm64-apple-ios.swiftmodule ] || { echo "error: .toolchain/swift is missing" >&2; exit 1; }
-scripts/fetch-engine.sh
+scripts/unpack-engine.sh
 xcodegen generate --spec App/project.yml --project App
 xcodebuild -project App/Xphone.xcodeproj -scheme Xphone -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO build

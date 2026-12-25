@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the compiler library from Swift's own source code, in place of the ready-made one that fetch-engine.sh gets.
+# Builds the compiler library from Swift's own source code, in place of the ready-made one in Engine.
 # Needs a Mac with Xcode 26.5, tens of GB of space and `brew install cmake ninja llvm@21 ccache`. Takes hours.
 # The recipe is https://github.com/cicada4ever/xtool-iOS-port (MIT). All sources are pinned to one commit each.
 # Usage: build-engine.sh [prepare|build]. `prepare` only gets and patches the sources, and works on Linux too.

@@ -5,6 +5,7 @@ public enum BuildError: Error, Equatable, CustomStringConvertible, LocalizedErro
     case noEntryPoint
     case engineMissing(String)
     case engineCannotLinkAgain
+    case engineStopped(String)
     case toolchainIncomplete(String)
     case compileFailed([Diagnostic], log: String)
     case linkFailed(String, log: String)
@@ -24,6 +25,9 @@ public enum BuildError: Error, Equatable, CustomStringConvertible, LocalizedErro
             return "The compiler could not be loaded: \(detail)"
         case .engineCannotLinkAgain:
             return "The linker can't run again until Xphone is reopened."
+        case .engineStopped(let log):
+            let end = log.split(separator: "\n").suffix(12).joined(separator: "\n")
+            return "The compiler stopped at a serious error. Your files are safe. Close Xphone and open it again before the next build." + (end.isEmpty ? "" : "\n" + end)
         case .toolchainIncomplete(let detail):
             return "The iOS SDK isn't ready: \(detail)"
         case .compileFailed(let diagnostics, let log):
