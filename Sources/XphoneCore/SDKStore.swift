@@ -44,7 +44,7 @@ public struct SDKStore {
             moduleSearchPaths: [swiftResources.appendingPathComponent("iphoneos")],
             librarySearchPaths: [sdk.appendingPathComponent("usr/lib"), sdk.appendingPathComponent("usr/lib/swift"),
                                  root.appendingPathComponent("lib")],
-            frameworkSearchPaths: [sdk.appendingPathComponent("System/Library/Frameworks")],
+            frameworkSearchPaths: ["Frameworks", "SubFrameworks"].map { sdk.appendingPathComponent("System/Library/" + $0) },
             extraSwiftFlags: ["-enable-cross-import-overlays"])
     }
 
@@ -79,22 +79,35 @@ public struct SDKStore {
         try? fm.removeItem(at: marker)
         try? fm.removeItem(at: moduleCache)
         try fm.createDirectory(at: moduleCache, withIntermediateDirectories: true)
-        let layout = try layout()
-        let source = root.appendingPathComponent("Prepare.swift")
-        let object = root.appendingPathComponent("Prepare.o")
-        defer { [source, object].forEach { try? fm.removeItem(at: $0) } }
-
         for (index, module) in Self.preparedModules.enumerated() {
             progress("Preparing \(module) (\(index + 1) of \(Self.preparedModules.count))")
-            try Data("import \(module)\n".utf8).write(to: source)
-            let result = try compiler.compileSwift(
-                ["-c", source.path] + layout.swiftArguments(deploymentTarget: Project.defaultDeploymentTarget)
-                    + ["-parse-as-library", "-module-name", "XphonePrepare", "-o", object.path])
+            let result = try use(module, with: compiler)
             guard result.exitCode == 0 else {
                 throw BuildError.compileFailed(Diagnostic.parse(result.log), log: result.log)
             }
         }
         try Data(markerText.utf8).write(to: marker, options: .atomic)
+    }
+
+    /// Every framework in the SDK that code can import. For checks on a computer.
+    public func frameworks() throws -> [String] {
+        let folder = sdk.appendingPathComponent("System/Library/Frameworks")
+        return try fm.contentsOfDirectory(atPath: folder.path).filter {
+            $0.hasSuffix(".framework") && fm.fileExists(atPath: folder.appendingPathComponent($0 + "/Modules").path)
+        }.map { String($0.dropLast(10)) }.sorted()
+    }
+
+    /// Compiles one import, which also makes the module for later.
+    public func use(_ module: String, with compiler: Compiler) throws -> ToolResult {
+        let layout = try layout()
+        let source = root.appendingPathComponent("Prepare.swift")
+        let object = root.appendingPathComponent("Prepare.o")
+        defer { [source, object].forEach { try? fm.removeItem(at: $0) } }
+
+        try Data("import \(module)\n".utf8).write(to: source)
+        return try compiler.compileSwift(
+            ["-c", source.path] + layout.swiftArguments(deploymentTarget: Project.defaultDeploymentTarget)
+                + ["-parse-as-library", "-module-name", "XphonePrepare", "-o", object.path])
     }
 
     public func remove() throws { try fm.removeItem(at: root) }

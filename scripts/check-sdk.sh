@@ -36,11 +36,44 @@ X=.build/debug/xphone; FAILED=0
 "$X" prepare "$BIN" "$LLD" "$OUT/tools"
 rm -rf "$OUT/new" && mkdir -p "$OUT/new"
 "$X" new SwiftUI NewSwiftUI "$OUT/new"; "$X" new UIKit NewUIKit "$OUT/new"
-for project in Examples/HelloXphone Examples/Everything Examples/Showcase "$OUT/new/NewSwiftUI" "$OUT/new/NewUIKit"; do
+# The same example as in the proof, but with Apple's UIKit instead of the hand-written one, and with Objective-C.
+cp -R Examples/Everything "$OUT/new/Everything"; APP="$OUT/new/Everything/App"
+cat > "$APP/App.swift" <<'CODE'
+import SwiftUI
+import UIKit
+final class AppDelegate: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+    func application(_ app: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = UIHostingController(rootView: Text("\(useAll())"))
+        if #available(iOS 26, *) { window.rootViewController?.view.cornerConfiguration = .capsule() }
+        window.makeKeyAndVisible()
+        self.window = window
+        return true
+    }
+}
+CODE
+cat > "$APP/main.swift" <<'CODE'
+import UIKit
+_ = UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(AppDelegate.self))
+CODE
+cat > "$APP/Old.m" <<'CODE'
+@import WebKit;
+#import <UIKit/UIKit.h>
+#import <CommonCrypto/CommonDigest.h>
+@interface Old : NSObject
+@end
+@implementation Old
++ (NSString *)name { if (@available(iOS 26.0, *)) { return @"new"; } return [NSString stringWithFormat:@"%d", CC_SHA256_DIGEST_LENGTH]; }
+@end
+CODE
+printf '#include <string>\n#include <vector>\nint letters() { std::vector<std::string> all{"a"}; return (int)all.size(); }\n' > "$APP/Text.cpp"
+for project in "$OUT/new/NewUIKit" "$OUT/new/NewSwiftUI" Examples/Showcase "$OUT/new/Everything"; do
   echo "== $project"; name=$(basename "$project")
   if "$X" build "$project" "$OUT/work/$name" "$BIN" "$LLD" "$OUT/tools"; then
     app=$(echo "$OUT/work/$name"/Payload/*.app)
     xcrun vtool -show-build "$app/$(plutil -extract CFBundleExecutable raw "$app/Info.plist")" | grep -E 'platform|minos'
   else FAILED=1; fi
 done
+"$X" frameworks "$BIN" "$LLD" "$OUT/tools"
 exit $FAILED

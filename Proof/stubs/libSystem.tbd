@@ -4,5 +4,5 @@ targets: [ arm64-ios ]
 install-name: '/usr/lib/libSystem.B.dylib'
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ '_malloc_size', '_memcpy', '_memmove', 'dyld_stub_binder' ]
+    symbols: [ '_dlsym', '_malloc_size', '_memcpy', '_memmove', 'dyld_stub_binder' ]
 ...

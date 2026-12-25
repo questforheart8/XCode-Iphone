@@ -125,7 +125,7 @@ final class BuildTests: FolderTestCase {
         project.keepsLog = true
         let compiler = FakeCompiler()
         let info = try plist(build(project, compiler).1)
-        XCTAssertEqual(compiler.clangCalls.compactMap(\.last).map { ($0 as NSString).lastPathComponent }.sorted(), ["XphoneLog.c", "a.m", "b.cpp"])
+        XCTAssertEqual(compiler.clangCalls.compactMap(\.last).map { ($0 as NSString).lastPathComponent }.sorted(), ["XphoneLog.c", "XphoneVersion.c", "a.m", "b.cpp"])
         XCTAssertTrue(compiler.clangCalls[0].contains(folder.path + "/Code"))
         XCTAssertTrue(compiler.linkCalls[0].contains("-lc++"))
         XCTAssertEqual(info["UIFileSharingEnabled"] as? Bool, true)
@@ -178,7 +178,7 @@ final class BuildTests: FolderTestCase {
         for (name, content) in ["photo.png": "a.png", "photo-xphone-dark.png": "b.png", "logo@2x.png": "a.pdf 2", "logo@3x.png": "a.pdf 3", "shot.png": "a.heic 0"] {
             XCTAssertEqual(try? String(contentsOf: app.appendingPathComponent(name), encoding: .utf8), content, name)
         }
-        XCTAssertEqual(compiler.clangCalls.compactMap(\.last).map { ($0 as NSString).lastPathComponent }, ["XphoneSupport.c"])
+        XCTAssertEqual(compiler.clangCalls.compactMap(\.last).map { ($0 as NSString).lastPathComponent }, ["XphoneVersion.c", "XphoneSupport.c"])
         let code = try XCTUnwrap(compiler.swiftTexts["XphoneAssets.swift"])
         for part in [#"let special: Set<String> = ["photo"]"#, #"case ImageResource(name: "photo", bundle: .main): self.init("photo""#, "static var accentColor: Color"] { XCTAssertTrue(code.contains(part), part) }
         XCTAssertThrowsError(try Builder(compiler: compiler, layout: layout, draw: { _, _ in nil }).build(project, in: work))

@@ -6,6 +6,22 @@ enum AppSupport {
     /// Goes at the end of the name of a picture's dark version.
     static let darkMark = "-xphone-dark"
 
+    /// What `if #available` calls. Xcode takes these two functions from clang's runtime library, which the SDK doesn't have.
+    /// The linker leaves them out of apps that don't need them.
+    static let versionCheck = """
+    extern void *dlsym(void *, const char *);
+    __attribute__((visibility("hidden"))) int __isPlatformVersionAtLeast(unsigned platform, unsigned major, unsigned minor, unsigned patch) {
+        static _Bool (*check)(unsigned, const void *);
+        if (!check) check = (_Bool (*)(unsigned, const void *))dlsym((void *)-2, "_availability_version_check");
+        unsigned wanted[2] = { platform, (major & 0xffff) << 16 | (minor & 0xff) << 8 | (patch & 0xff) };
+        return check && check(1, wanted);
+    }
+    __attribute__((visibility("hidden"))) int __isOSVersionAtLeast(int major, int minor, int patch) {
+        return __isPlatformVersionAtLeast(2, (unsigned)major, (unsigned)minor, (unsigned)patch);
+    }
+
+    """
+
     static func source(darkPictures: Bool, templates: [String] = [], accent: AssetCatalog.Color?) -> String? {
         guard darkPictures || !templates.isEmpty || accent != nil else { return nil }
         var parts = ["""

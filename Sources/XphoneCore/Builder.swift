@@ -128,6 +128,11 @@ public struct Builder {
             try Data(LogKeeper.source.utf8).write(to: file)
             nativeFiles.append(file)
         }
+        if project.kind != .library {
+            let file = objects.appendingPathComponent("XphoneVersion.c")
+            try Data(AppSupport.versionCheck.utf8).write(to: file)
+            nativeFiles.append(file)
+        }
         if project.kind != .library,
            let support = AppSupport.source(darkPictures: !project.darkImages.isEmpty, templates: project.templateImages, accent: project.kind == .app ? project.colors[project.accentColor] : nil) {
             let file = objects.appendingPathComponent("XphoneSupport.c")
@@ -321,7 +326,8 @@ public struct Builder {
         if let sdk = layout.sdk {
             arguments += ["-isysroot", sdk.path, "-target-sdk-version=\(layout.sdkVersion)",
                           "-internal-externc-isystem", sdk.path + "/usr/include",
-                          "-internal-iframework", sdk.path + "/System/Library/Frameworks"]
+                          "-internal-iframework", sdk.path + "/System/Library/Frameworks",
+                          "-internal-iframework", sdk.path + "/System/Library/SubFrameworks"]
         }
         return arguments + ["-o", object.path, source.path]
     }

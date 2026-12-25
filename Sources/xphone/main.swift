@@ -6,6 +6,7 @@ let usage = """
 usage: xphone build [--proof] <project> <work folder> <swift bin folder> <ld64.lld> <toolchain folder>
        xphone import <Xcode .xip> <toolchain folder>
        xphone prepare <swift bin folder> <ld64.lld> <toolchain folder>
+       xphone frameworks <swift bin folder> <ld64.lld> <toolchain folder>
        xphone new <SwiftUI|UIKit> <name> <folder>
 
 The toolchain folder holds "swift", made by scripts/prepare-proof.sh, and "sdk", made by import and prepare.
@@ -14,7 +15,7 @@ var arguments = Array(CommandLine.arguments.dropFirst())
 let action = arguments.isEmpty ? "" : arguments.removeFirst()
 let isProof = arguments.first == "--proof"
 if isProof { arguments.removeFirst() }
-let counts = ["build": 5, "import": 2, "prepare": 3, "new": 3]
+let counts = ["build": 5, "import": 2, "prepare": 3, "frameworks": 3, "new": 3]
 guard counts[action] == arguments.count else {
     print(usage)
     exit(64)
@@ -51,6 +52,14 @@ do {
             if Int(part * 20) > shown { shown = Int(part * 20); print("\(shown * 5)%") }
         }
     case "prepare": try store.prepare(with: try compiler(paths[0], paths[1]), progress: { print($0) })
+    case "frameworks":
+        let tools = try compiler(paths[0], paths[1]), all = try store.frameworks()
+        var failed = 0
+        for name in all {
+            let result = try store.use(name, with: tools)
+            if result.exitCode != 0 { failed += 1; print("-- \(name) can't be imported:\n" + result.log.prefix(600)) }
+        }
+        print("\(all.count - failed) of \(all.count) frameworks can be imported")
     case "new":
         let template: ProjectTemplate = arguments[0] == "UIKit" ? .uiKit : .swiftUI
         print(try template.create(named: arguments[1], bundleIdentifier: "com.xphone.\(arguments[1])", in: paths[2]).path)

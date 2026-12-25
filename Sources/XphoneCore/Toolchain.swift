@@ -74,8 +74,8 @@ public struct SDKLayout: Sendable {
         return arguments + extraSwiftFlags
     }
 
-    /// Clang can also look for modules in the folders inside a search folder. On the iPhone the built-in compiler doesn't
-    /// find anything that way, so it is off everywhere: what works on a computer then also works on the phone.
+    /// Clang can also look for modules in the folders inside a search folder. It doesn't with Apple's SDK, so this is off
+    /// everywhere: what works in the proof without that SDK then also works with it.
     static let noFolderSearch = ["-fno-modulemap-allow-subdirectory-search"]
 
     /// Names the SDK's modules that only that search would find.
