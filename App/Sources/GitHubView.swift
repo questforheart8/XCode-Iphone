@@ -117,7 +117,7 @@ struct GitHubView: View {
                     Button { let text = message; run("Sending") { try await sync.push(message: text, leavingOut: leftOut); message = "" } } label: {
                         Image(systemName: "arrow.up").fontWeight(.bold).frame(width: 22, height: 22)
                     }
-                    .pageButton(isMain: true).buttonBorderShape(.circle).disabled(message.isEmpty || !app.hasToken || changes.paths.allSatisfy(leftOut.contains)).accessibilityLabel("Send to GitHub")
+                    .pageButton(isMain: true).roundButton().disabled(message.isEmpty || !app.hasToken || changes.paths.allSatisfy(leftOut.contains)).accessibilityLabel("Send to GitHub")
                 }
             }
         } header: { Text("Your Changes") } footer: { if !changes.isEmpty, !app.hasToken { Text("Add a GitHub token in Settings first.") } }

@@ -4,9 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mac: { description: "GitHub's Intel Macs are less busy, but have no Xcode 27", type: choice, options: [macos-26-intel, xcode-27], default: macos-26-intel }
+      examples: { description: Also run the tests and build the examples with Apple's SDK, type: boolean, default: false }
 permissions: { contents: read }
 jobs:
   swift-folder:
+    if: inputs.examples
     runs-on: ubuntu-24.04
     container: swift:6.3.2-noble@sha256:c4336909a71b2e69b884f4078cdf98c0cd081911632cb349ef72abc4cbed69fc
     timeout-minutes: 30
@@ -36,6 +38,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: Xphone-unsigned, path: .build/ipa/Xphone.ipa, if-no-files-found: error }
   real-sdk:
+    if: inputs.examples
     needs: swift-folder
     runs-on: macos-26-intel
     timeout-minutes: 60

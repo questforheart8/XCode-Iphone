@@ -26,6 +26,11 @@ extension View {
         if #available(iOS 26, *) { glassEffectID(id, in: space) } else { self }
     }
 
+    /// Makes a button round. iOS 16 has only the capsule for that.
+    @ViewBuilder func roundButton() -> some View {
+        if #available(iOS 17, *) { buttonBorderShape(.circle) } else { buttonBorderShape(.capsule) }
+    }
+
     /// Glass casts light and shadow a little outside its shape, which a scrolling row must not cut off.
     @ViewBuilder func showsEdges() -> some View {
         if #available(iOS 17, *) { scrollClipDisabled() } else { self }
