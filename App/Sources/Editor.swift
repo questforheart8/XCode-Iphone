@@ -262,6 +262,7 @@ private struct EditorBar<Outline: View, Editing: View>: ViewModifier {
 
     /// The Build button gets a piece of glass of its own. iOS 27 has its own place for things that are needed less.
     @ViewBuilder private func buttons<Page: View>(_ page: Page) -> some View {
+        #if SDK27
         if #available(iOS 27, *) {
             page.toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) { outline() }
@@ -269,7 +270,14 @@ private struct EditorBar<Outline: View, Editing: View>: ViewModifier {
                 ToolbarItem(placement: .navigationBarTrailing) { BuildButton(workspace: workspace) }
                 ToolbarOverflowMenu { editing() }
             }
-        } else if #available(iOS 26, *) {
+        } else { olderButtons(page) }
+        #else
+        olderButtons(page)
+        #endif
+    }
+
+    @ViewBuilder private func olderButtons<Page: View>(_ page: Page) -> some View {
+        if #available(iOS 26, *) {
             page.toolbar {
                 ToolbarItemGroup(placement: .navigationBarTrailing) { outline(); Menu { editing() } label: { Label("Edit", systemImage: "wand.and.stars") } }
                 ToolbarSpacer(.fixed, placement: .navigationBarTrailing)

@@ -12,7 +12,7 @@ It has a project browser, a code editor, a terminal, and two-way syncing with Gi
 
 ## What it needs
 
-- iOS 16 or later. Liquid Glass, builds that go on in the background and the build status above the tab bar need iOS 26. Dragging file tabs into another order needs iOS 27.
+- iOS 16 or later. Liquid Glass, builds that go on in the background and the build status above the tab bar need iOS 26. Dragging file tabs into another order needs iOS 27 and a build made with Xcode 27.
 - The iOS 26.5 SDK, which can't be shared. Download `Xcode_26.5_Apple_silicon.xip` from Apple with your own account, and choose it in Xphone's settings. Xphone takes out only the SDK.
 - A GitHub token, only for private repositories and for sending. It is kept in the keychain.
 
@@ -43,6 +43,6 @@ swift run xphone build --proof Examples/HelloXphone /tmp/hello "$SWIFT" /usr/lib
 
 ## Build Xphone itself
 
-The "Build Xphone" GitHub action is started by hand. It makes Swift's module folder on Linux, builds the app on a Mac with Xcode 27.2 and `scripts/build-app.sh`, and separately builds the examples against the real SDK with `scripts/check-sdk.sh`.
+The "Build Xphone" GitHub action is started by hand. It makes Swift's module folder on Linux, builds the app on a Mac with Xcode 26.5 (or 27.2, if you choose it) and `scripts/build-app.sh`, and separately builds the examples against the real SDK with `scripts/check-sdk.sh`.
 
 See [docs/compiler-choice.md](docs/compiler-choice.md) for why this compiler was chosen.

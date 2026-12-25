@@ -50,11 +50,15 @@ struct DeskView: View {
     @ViewBuilder private var panes: some View {
         let first = pane(left, isActive: !isRightActive) { isRightActive = false }
         let second = pane(right, isActive: isRightActive) { isRightActive = true }
+        #if SDK27
         if !isSplit { first } else if #available(iOS 27.1, *) {
             ArrangementView { first } secondary: { second }.arrangementViewStyle(.split)
         } else {
             HStack(spacing: 0) { first; Divider(); second }
         }
+        #else
+        if !isSplit { first } else { HStack(spacing: 0) { first; Divider(); second } }
+        #endif
     }
 
     private var tabs: some View {
@@ -71,6 +75,7 @@ struct DeskView: View {
 
     /// On iOS 27 the tabs can be dragged into another order.
     @ViewBuilder private var openFiles: some View {
+        #if SDK27
         if #available(iOS 27, *) {
             HStack(spacing: 2) { ForEach(open) { tab($0.id) }.reorderable() }
                 .reorderContainer(for: OpenFile.self) { change in
@@ -81,6 +86,9 @@ struct DeskView: View {
                     open.insert(contentsOf: moved, at: place)
                 }
         } else { HStack(spacing: 2) { ForEach(open) { tab($0.id) } } }
+        #else
+        HStack(spacing: 2) { ForEach(open) { tab($0.id) } }
+        #endif
     }
 
     private func tab(_ file: URL) -> some View {

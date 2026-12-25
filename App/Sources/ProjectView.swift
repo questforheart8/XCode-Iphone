@@ -50,7 +50,10 @@ struct ProjectView: View {
     /// Sets Build apart from the other tabs, as a round button of its own. iOS 27 has a role for that. iOS 26 does it only for
     /// the search tab, whose name and picture can be changed.
     @available(iOS 18, *) private var buildRole: TabRole? {
-        if #available(iOS 27, *) { return .prominent } else if #available(iOS 26, *), width == .compact { return .search } else { return nil }
+        #if SDK27
+        if #available(iOS 27, *) { return .prominent }
+        #endif
+        if #available(iOS 26, *), width == .compact { return .search } else { return nil }
     }
 
     private var files: some View {

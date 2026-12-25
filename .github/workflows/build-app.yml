@@ -1,6 +1,9 @@
 name: Build Xphone
 # Only by hand, so that pushes never start a build.
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      mac: { description: "GitHub's Intel Macs are less busy, but have no Xcode 27", type: choice, options: [macos-26-intel, xcode-27], default: macos-26-intel }
 permissions: { contents: read }
 jobs:
   swift-folder:
@@ -21,24 +24,25 @@ jobs:
       - run: tar -czf swift.tar.gz -C .toolchain/proof swift
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: swift-folder, path: swift.tar.gz, if-no-files-found: error }
-  # Xphone itself uses the newest SDK, for Liquid Glass. The apps it compiles use the iOS 26.5 SDK, which fits its compiler.
+  # Xcode 26.5 has all of Liquid Glass. Only a few things for iOS 27 need Xcode 27 (SDK27 in the code).
   app:
     needs: swift-folder
-    runs-on: xcode-27
+    runs-on: ${{ inputs.mac }}
     timeout-minutes: 45
-    env: { DEVELOPER_DIR: /Applications/Xcode_27.2.app }
+    env: { DEVELOPER_DIR: "/Applications/Xcode_${{ inputs.mac == 'xcode-27' && '27.2' || '26.5' }}.app" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with: { name: swift-folder }
       - run: mkdir -p .toolchain && tar -xzf swift.tar.gz -C .toolchain
+      - run: ls -d /Applications/Xcode*; uname -m; xcodebuild -version
       - run: brew install xcodegen
       - run: scripts/build-app.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: Xphone-unsigned, path: .build/ipa/Xphone.ipa, if-no-files-found: error }
   real-sdk:
     needs: swift-folder
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 60
     env: { DEVELOPER_DIR: /Applications/Xcode_26.5.app }
     steps:
