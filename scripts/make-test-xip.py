@@ -65,6 +65,8 @@ def pack(data):
 
 
 if __name__ == "__main__":
+    if not os.path.isdir(os.path.join(APP, WANTED[3])):
+        sys.exit(f"{APP} isn't an Xcode with the iOS SDK.")
     body = OUT + ".body"
     with open(body, "wb") as file, multiprocessing.get_context("fork").Pool() as pool:
         file.write(b"pbzx" + struct.pack(">Q", CHUNK))

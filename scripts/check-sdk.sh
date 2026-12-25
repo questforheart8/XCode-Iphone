@@ -35,7 +35,7 @@ SDK="$(cd "$(xcrun --sdk iphoneos --show-sdk-path)" && pwd -P)"
 rm -rf "$TOOLS" && mkdir -p "$TOOLS" && cp -R .toolchain/swift "$TOOLS/swift"
 swift build --product xphone
 X=.build/debug/xphone; FAILED=0
-[ -f "$OUT/test.xip" ] || python3 scripts/make-test-xip.py "$(cd "$DEVELOPER_DIR/../.." && pwd -P)" "$OUT/test.xip"
+[ -f "$OUT/test.xip" ] || python3 scripts/make-test-xip.py "$(cd "$(xcode-select -p)/../.." && pwd -P)" "$OUT/test.xip"
 rm -rf "$OUT/new" && mkdir -p "$OUT/new"
 "$X" new SwiftUI NewSwiftUI "$OUT/new"; "$X" new UIKit NewUIKit "$OUT/new"
 # The same example as in the proof, but with Apple's UIKit instead of the hand-written one, and with Objective-C.

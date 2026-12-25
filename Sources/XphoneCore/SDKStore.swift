@@ -137,7 +137,9 @@ public struct SDKStore {
 
     private static func freeSpace(at folder: URL) -> Int64? {
         #if canImport(Darwin)
-        return try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        // The first one also counts what iOS can clear, but is 0 where the system doesn't know it.
+        guard let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else { return nil }
+        return max(values.volumeAvailableCapacityForImportantUsage ?? 0, Int64(values.volumeAvailableCapacity ?? 0))
         #else
         return ((try? FileManager.default.attributesOfFileSystem(forPath: folder.path))?[.systemFreeSize] as? NSNumber)?.int64Value
         #endif
