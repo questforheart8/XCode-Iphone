@@ -72,6 +72,22 @@ final class SDKTests: FolderTestCase {
         }
     }
 
+    func testStopsEarly() throws {
+        let file = root.appendingPathComponent("Xcode.xip")
+        var store = SDKStore(root: root.appendingPathComponent("sdk"), swiftResources: root), last = 0.0
+        // The version is known long before the end.
+        let sdk = "./Xcode.app" + CPIOReader.sdkMarker
+        try xip(cpio([(sdk + "SDKSettings.json", 0o100644, "{\"Version\":\"18.0\"}"), (sdk + "big", 0o100644, String(repeating: "x", count: 5000))])).write(to: file)
+        assertThrows(ArchiveError.wrongSDK(found: "18.0", needed: "26.5")) { try store.importXcode(file) { last = $0 } }
+        XCTAssertLessThan(last, 0.3)
+        store.neededSpace = .max
+        XCTAssertThrowsError(try store.importXcode(file) { _ in }) { XCTAssertTrue("\($0)".contains("noSpace")) }
+        // Numbers in the archive have no sign.
+        let reader = CPIOReader(root: root)
+        let head = String(decoding: cpio([("a", 0o100644, "")]), as: UTF8.self)
+        XCTAssertThrowsError(try reader.add(Data((head.prefix(65) + "-0000000001" + head.dropFirst(76)).utf8)))
+    }
+
     func testPrepare() throws {
         let swift = root.appendingPathComponent("swift"), file = root.appendingPathComponent("Xcode.xip")
         for part in ["shims/module.modulemap", "clang/include/stddef.h", "iphoneos/Swift.swiftmodule/arm64-apple-ios.swiftmodule"] {

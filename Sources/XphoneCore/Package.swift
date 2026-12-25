@@ -23,6 +23,24 @@ struct PackageReference: Equatable, Sendable {
             case .branch, .revision: return nil
             }
         }
+        /// Asks for one certain state of the code instead of a version.
+        var isFixed: Bool {
+            switch self {
+            case .branch, .revision: return true
+            default: return false
+            }
+        }
+        /// In words, for messages.
+        var text: String {
+            switch self {
+            case .exact(let version): return version
+            case .upToNextMajor(let version): return "\(version) or newer, before the next major version"
+            case .upToNextMinor(let version): return "\(version) or newer, before the next minor version"
+            case .range(let low, let high): return "\(low) up to \(high)"
+            case .branch(let name): return "the branch \(name)"
+            case .revision(let commit): return "the commit \(commit.prefix(7))"
+            }
+        }
     }
     struct Version: Comparable {
         var major: Int, minor: Int, patch: Int
@@ -88,7 +106,7 @@ struct PackagePins {
         }
     }
 
-    private static func key(_ link: String) -> String {
+    static func key(_ link: String) -> String {
         let link = link.lowercased().replacingOccurrences(of: "git@github.com:", with: "github.com/")
         let name = link.hasSuffix(".git") ? String(link.dropLast(4)) : link
         return name.split(separator: "/").suffix(2).joined(separator: "/")
@@ -134,6 +152,8 @@ public enum PackageError: Error, LocalizedError, Equatable {
     case noVersion(String)
     case missingProduct(String)
     case loop(String)
+    /// Two packages ask for things that can't both be had.
+    case conflict(String, String)
 
     public var errorDescription: String? {
         switch self {
@@ -143,6 +163,7 @@ public enum PackageError: Error, LocalizedError, Equatable {
         case .noVersion(let name): return "The package \(name) has no version that fits what the project asks for."
         case .missingProduct(let name): return "No package offers \(name)."
         case .loop(let name): return "The package target \(name) depends on itself."
+        case .conflict(let name, let why): return "The package \(name) is wanted in two ways that don't fit together: \(why). Adding \(name) to the project itself settles it."
         }
     }
 }
@@ -393,17 +414,27 @@ struct PackageManifest {
 /// Finds and downloads the packages of a project. They are kept in the project's hidden `.xphone` folder.
 public struct PackageStore: Sendable {
     let folder: URL
+    private let scope: FileScope
     let token: String?
     let http: HTTP?
 
     public init(project: URL, token: String? = nil, http: HTTP? = nil) {
         folder = project.appendingPathComponent(".xphone/Packages")
+        scope = FileScope(project)
         self.token = token
         self.http = http
     }
 
-    func location(of package: PackageReference) -> URL {
-        if case .folder(let url) = package.location { return url }
+    /// Where a package is, or goes. Never outside the project's folder.
+    func location(of package: PackageReference) throws -> URL {
+        if case .folder(let url) = package.location {
+            guard scope.contains(url) else { throw PackageError.unreadable(url.lastPathComponent, "it is outside the project's folder") }
+            return url
+        }
+        // The name comes from the address, so it must be a plain folder name.
+        guard !package.identity.isEmpty, !package.identity.hasPrefix("."), !package.identity.contains("/") else {
+            throw PackageError.unreadable(package.identity, "its address has an unusual form")
+        }
         return folder.appendingPathComponent(package.identity)
     }
 
@@ -422,15 +453,48 @@ public struct PackageStore: Sendable {
     public func download(for project: URL, newest: Bool = false, progress: @Sendable (String) -> Void = { _ in }) async throws -> Bool {
         guard let (file, xcode) = try Project.xcodeProject(in: project) else { return false }
         let pins = PackagePins(for: file)
-        var waiting = xcode.packages, seen: Set<String> = [], locks: [PackagePins.Lock] = [], hasNew = false
+        typealias Wish = (rule: PackageReference.Requirement, by: String)
+        // What each package is wanted as. A wish that comes up late can rule out the version taken before, and then
+        // everything is gone through again with that wish known from the start.
+        var wishes: [String: [Wish]] = [:], round = 0
+        var waiting: [(package: PackageReference, by: String?)] = [], links: [String: (link: String?, by: String?)] = [:]
+        var locks: [PackagePins.Lock] = [], hasNew = false
+        func start() { (waiting, links, locks, hasNew, round) = (xcode.packages.map { ($0, nil) }, [:], [], false, round + 1) }
+        start()
         while !waiting.isEmpty {
-            let package = waiting.removeFirst()
-            guard seen.insert(package.identity).inserted else { continue }
-            let target = location(of: package)
+            try Task.checkCancellation()
+            let (package, by) = waiting.removeFirst(), name = package.identity
+            if let known = links[name] {
+                guard case .link(let link, let rule) = package.location, let first = known.link else { continue }
+                let isSame = PackagePins.key(link) == PackagePins.key(first)
+                // A copy, a branch or a commit that the project itself chose stands, as in Xcode.
+                if known.by == nil, !isSame || wishes[name]?.first?.rule.isFixed == true { continue }
+                guard isSame else {
+                    throw PackageError.conflict(name, "\(known.by ?? "") takes it from \(first), and \(by ?? "") from \(link)")
+                }
+                let lock = locks.first { $0.identity == name }
+                let isMet = lock?.version.map { rule.newest(of: [$0]) != nil } ?? (rule == wishes[name]?.first?.rule)
+                if isMet { continue }
+                let all = (wishes[name] ?? []) + [(rule, by ?? "the project")]
+                guard round < 30, !all.contains(where: \.rule.isFixed) else {
+                    throw PackageError.conflict(name, all.map { "\($0.by) needs \($0.rule.text)" }.joined(separator: ", and "))
+                }
+                wishes[name] = all
+                start()
+                continue
+            }
+            if case .link(let link, let rule) = package.location {
+                links[name] = (link, by)
+                if wishes[name] == nil { wishes[name] = [(rule, by ?? "the project")] }
+            } else { links[name] = (nil, by) }
+            let target = try location(of: package)
             if case .link(let link, let wanted) = package.location {
-                let known = newest ? nil : pins.lock(package.identity, link, wanted)
+                let all = wishes[name] ?? [], locked = pins.lock(name, link, wanted)
+                // A locked version counts only if it suits everyone.
+                let suits = all.count < 2 || locked?.version.map { version in all.allSatisfy { $0.rule.newest(of: [version]) != nil } } == true
+                let known = newest || !suits ? nil : locked
                 if known == nil { progress("Looking for the version of \(package.identity)") }
-                let lock = try await known.orElse { try await resolve(package.identity, link, wanted) }
+                let lock = try await known.orElse { try await resolve(package.identity, link, all) }
                 if known == nil, lock != pins.lock(package.identity, link, wanted) { hasNew = true }
                 locks.append(lock)
                 if !isCurrent(target, link, lock.requirement) {
@@ -439,7 +503,7 @@ public struct PackageStore: Sendable {
                     try await fetch(package.identity, link, lock.requirement, to: target)
                 }
             }
-            waiting += try manifest(at: target).packages
+            waiting += try manifest(at: target).packages.map { ($0, name) }
         }
         if hasNew { try pins.write(locks) }
         return hasNew
@@ -472,7 +536,8 @@ public struct PackageStore: Sendable {
     }
 
     /// Finds the exact commit that a project's wish means now.
-    private func resolve(_ identity: String, _ link: String, _ requirement: PackageReference.Requirement) async throws -> PackagePins.Lock {
+    private func resolve(_ identity: String, _ link: String, _ wishes: [(rule: PackageReference.Requirement, by: String)]) async throws -> PackagePins.Lock {
+        guard let requirement = wishes.first?.rule else { throw PackageError.noVersion(identity) }
         struct Commit: Decodable { let sha: String }
         func commit(_ name: String) async throws -> String {
             guard let escaped = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { throw PackageError.noVersion(identity) }
@@ -490,7 +555,12 @@ public struct PackageStore: Sendable {
                 tags += next
                 if next.count < 100 { break }
             }
-            guard let best = requirement.newest(of: tags.map(\.name)), let tag = tags.first(where: { $0.name == best }),
+            let fitting = tags.map(\.name).filter { name in wishes.dropFirst().allSatisfy { $0.rule.newest(of: [name]) != nil } }
+            guard let best = requirement.newest(of: fitting) else {
+                if wishes.count < 2 { throw PackageError.noVersion(identity) }
+                throw PackageError.conflict(identity, wishes.map { "\($0.by) needs \($0.rule.text)" }.joined(separator: ", and "))
+            }
+            guard let tag = tags.first(where: { $0.name == best }),
                   let number = PackageReference.Version(best) else { throw PackageError.noVersion(identity) }
             return .init(identity: identity, link: link, revision: tag.commit.sha, version: "\(number.major).\(number.minor).\(number.patch)", branch: nil)
         }
@@ -516,7 +586,7 @@ public struct PackageStore: Sendable {
         while !waiting.isEmpty {
             let reference = waiting.removeFirst()
             guard seen.insert(reference.identity).inserted else { continue }
-            let place = location(of: reference)
+            let place = try location(of: reference)
             guard FileManager.default.fileExists(atPath: place.path) else { missing.append(reference.identity); continue }
             let manifest = try manifest(at: place)
             manifests.append((reference.identity, place, manifest))

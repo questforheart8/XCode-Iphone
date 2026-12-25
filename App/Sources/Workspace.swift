@@ -35,7 +35,9 @@ final class Workspace: ObservableObject, Identifiable {
     @Published var completion = CompletionIndex()
     /// Makes the built app save its messages, and Xphone fetch new code by itself.
     @Published private var options: Options
-    private var lastError: Error?, hasBuilt = false, stop: StopFlag?, following: Task<Void, Never>?
+    /// Set between pressing Stop and the end of the step that is running, which can't be broken off.
+    @Published private(set) var isStopping = false
+    private var lastError: Error?, hasBuilt = false, stop: StopFlag?, downloads: Task<Bool, Error>?, following: Task<Void, Never>?
 
     var name: String { folder.lastPathComponent }
     var scope: FileScope { FileScope(folder) }
@@ -104,7 +106,30 @@ final class Workspace: ObservableObject, Identifiable {
     // MARK: Building
 
     func startBuild() { Task { _ = try? await build { _ in } } }
-    func stopBuild() { stop?.set() }
+    func stopBuild() {
+        guard isBuilding, !isStopping else { return }
+        stop?.set()
+        downloads?.cancel()
+        (isStopping, state) = (true, .working("Stopping"))
+        Live.say("Stopping")
+    }
+
+    /// Gets the packages in a task of its own, so that Stop can break it off.
+    private func getPackages(newest: Bool = false, print: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Bool {
+        let store = PackageStore(project: folder, token: app.token, http: Live.http), folder = folder
+        let task = Task.detached {
+            try await store.download(for: folder, newest: newest) { step in
+                print(step)
+                Task { @MainActor in self.report(step) }
+            }
+        }
+        downloads = task
+        defer { downloads = nil }
+        return try await task.value
+    }
+
+    /// Whether an error only means that the person pressed Stop.
+    private func wasStopped(_ error: Error) -> Bool { error is CancellationError || stop?.isSet == true }
 
     @discardableResult
     func build(print: @escaping @Sendable (String) -> Void) async throws -> URL {
@@ -118,11 +143,10 @@ final class Workspace: ObservableObject, Identifiable {
         // Text that is still being typed must be part of the build.
         NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
         do {
-            let ipa: URL = try await app.awake("Building \(name)", stop: { stop.set() }) {
-                try await PackageStore(project: folder, token: app.token, http: Live.http).download(for: folder) { step in
-                    print(step)
-                    Task { @MainActor in self.report(step) }
-                }
+            defer { isStopping = false }
+            let ipa: URL = try await app.awake("Building \(name)", stop: { self.stopBuild() }) {
+                _ = try await getPackages(print: print)
+                if stop.isSet { throw CancellationError() }
                 let (output, warnings) = try await CompilerService.shared.build(folder, name: name, debug: isDebug, keepsLog: keepsLog, stop: stop) { step in
                     print(step)
                     Task { @MainActor in self.report(step) }
@@ -133,10 +157,12 @@ final class Workspace: ObservableObject, Identifiable {
             hasBuilt = true
             rememberBuild()
             state = .built(ipa)
+            Live.say("\(name) is ready")
             return ipa
-        } catch is CancellationError {
+        } catch where wasStopped(error) {
             clock = nil
             state = .idle
+            Live.say("The build was stopped")
             throw CancellationError()
         } catch {
             throw remember(error)
@@ -144,7 +170,7 @@ final class Workspace: ObservableObject, Identifiable {
     }
 
     private func report(_ step: String) {
-        guard isBuilding else { return }
+        guard isBuilding, !isStopping else { return }
         state = .working(step)
         clock?.begin(step)
         BackgroundWork.shared.note(step)
@@ -153,12 +179,12 @@ final class Workspace: ObservableObject, Identifiable {
     /// Moves the project's packages to the newest versions that its rules allow. Gives what happened.
     func updatePackages() async throws -> String {
         guard !isBuilding else { throw Problem(text: "Wait until the build is done.") }
-        state = .working("Looking for new versions")
-        clock = BuildClock()
-        defer { (state, clock) = (.idle, nil) }
-        let hasNew = try await PackageStore(project: folder, token: app.token, http: Live.http).download(for: folder, newest: true) { step in
-            Task { @MainActor in self.report(step) }
-        }
+        // The last build stays on the Build page.
+        let before = (state, clock)
+        defer { (state, clock) = before; isStopping = false }
+        (stop, state, clock) = (StopFlag(), .working("Looking for new versions"), BuildClock())
+        let hasNew: Bool
+        do { hasNew = try await getPackages(newest: true) } catch where wasStopped(error) { return "Stopped. The packages stay as they were." }
         return hasNew ? "The packages have new versions. The next build uses them." : "The packages already have their newest versions."
     }
 
@@ -171,7 +197,20 @@ final class Workspace: ObservableObject, Identifiable {
         default: break
         }
         state = .failed(error.localizedDescription)
+        Live.say("The build failed. \(failure)")
         return error
+    }
+
+    /// Keeps error marks beside their lines while the file is edited.
+    func moveIssues(in file: URL, from old: String, to new: String) {
+        let path = file.resolvingSymlinksInPath().path
+        let mine = issues.indices.filter { URL(fileURLWithPath: issues[$0].file).resolvingSymlinksInPath().path == path }
+        guard !mine.isEmpty else { return }
+        let places = LineMarks.moved(Set(mine.map { issues[$0].line }), from: old, to: new)
+        var list = issues
+        // The message of a line that is gone stays in the list of the build.
+        for index in mine { if let line = places[list[index].line] { list[index] = list[index].at(line: line) } }
+        if list != issues { issues = list }
     }
 
     // MARK: Reports
@@ -209,14 +248,21 @@ final class Workspace: ObservableObject, Identifiable {
 
     private func follow() async {
         while !Task.isCancelled {
-            if followsGitHub, !isBuilding, sync.repository != nil, (try? sync.status().isEmpty) == true,
-               (try? await sync.hasNews()) == true, (try? await sync.pull())?.isEmpty == false {
+            if followsGitHub, !isBuilding, sync.repository != nil, await hasNoChanges(), (try? await sync.hasNews()) == true,
+               await hasNoChanges(), (try? await sync.pull())?.isEmpty == false {
                 objectWillChange.send()
                 NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
                 _ = try? await build { _ in }
             }
             try? await Task.sleep(nanoseconds: 30_000_000_000)
         }
+    }
+
+    /// Text that is still being typed is a change too. The files are compared away from the screen's thread.
+    private func hasNoChanges() async -> Bool {
+        NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
+        let sync = sync
+        return await Task.detached(priority: .utility) { (try? sync.status().isEmpty) == true }.value
     }
 
     // MARK: Suggestions while typing

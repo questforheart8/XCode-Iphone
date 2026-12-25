@@ -19,6 +19,11 @@ struct GitHubView: View {
     @State private var note: String?
     @State private var isNamingBranch = false
     @State private var isSendingCopy = false
+    /// Nil while it isn't known.
+    @State private var isPublic: Bool?
+    /// Files that look like keys stay here unless the person says otherwise, each time.
+    @State private var sendsSecrets = false
+    @State private var merging: String?
 
     private var sync: GitHubSync { workspace.sync }
 
@@ -35,7 +40,7 @@ struct GitHubView: View {
         .navigationTitle("GitHub")
         .navigationBarTitleDisplayMode(.large)
         .subtitle(repository ?? "")
-        .modifier(BranchBar(isShown: repository != nil) { branchMenu })
+        .modifier(BranchBar(isShown: repository != nil, merging: $merging, branch: branch, merge: merge) { branchMenu })
         .onAppear(perform: refresh)
         .onReceive(NotificationCenter.default.publisher(for: EditorDocument.reloadAll)) { _ in refresh() }
         .task { await loadBranches() }
@@ -56,7 +61,7 @@ struct GitHubView: View {
             TextField("Name", text: $newBranch).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Send") {
                 let branch = newBranch, text = message.isEmpty ? "Edit on iPhone" : message
-                run("Sending") { try await sync.push(message: text, toNewBranch: branch); note = "Your version is on the branch \(branch). Merge the other branch into it here, or ask Claude to." }
+                run("Sending") { try await sync.push(message: text, toNewBranch: branch, leavingOut: leftOut); note = "Your version is on the branch \(branch). Merge the other branch into it here, or ask Claude to." }
             }
             Button("Cancel", role: .cancel) {}
         }
@@ -101,12 +106,18 @@ struct GitHubView: View {
                 ForEach(changes.added, id: \.self) { row($0, "New", .green) }
                 ForEach(changes.changed, id: \.self) { row($0, "Edited", .orange) }
                 ForEach(changes.deleted, id: \.self) { row($0, "Deleted", .red) }
+                if isPublic == true { Label("This repository is public. Anyone can read what you send.", systemImage: "eye").font(.footnote).ink(.orange) }
+                if !changes.secrets.isEmpty {
+                    Label(sendsSecrets ? "These look like keys or passwords, and will be sent: \(changes.secrets.joined(separator: ", "))"
+                        : "These look like keys or passwords, so they stay on this iPhone: \(changes.secrets.joined(separator: ", "))", systemImage: "key.fill").font(.footnote).ink(.orange)
+                    Toggle("Send Them Too", isOn: $sendsSecrets)
+                }
                 HStack(spacing: 10) {
                     TextField("What did you change?", text: $message).submitLabel(.done)
-                    Button { let text = message; run("Sending") { try await sync.push(message: text); message = "" } } label: {
+                    Button { let text = message; run("Sending") { try await sync.push(message: text, leavingOut: leftOut); message = "" } } label: {
                         Image(systemName: "arrow.up").fontWeight(.bold).frame(width: 22, height: 22)
                     }
-                    .pageButton(isMain: true).buttonBorderShape(.circle).disabled(message.isEmpty || !app.hasToken).accessibilityLabel("Send to GitHub")
+                    .pageButton(isMain: true).buttonBorderShape(.circle).disabled(message.isEmpty || !app.hasToken || changes.paths.allSatisfy(leftOut.contains)).accessibilityLabel("Send to GitHub")
                 }
             }
         } header: { Text("Your Changes") } footer: { if !changes.isEmpty, !app.hasToken { Text("Add a GitHub token in Settings first.") } }
@@ -141,7 +152,7 @@ struct GitHubView: View {
         Button { newBranch = ""; isNamingBranch = true } label: { Label("New Branch", systemImage: "plus") }
         Menu {
             ForEach(branches.filter { $0.name != branch && $0.name != GitHubSync.reportBranch }) { item in
-                Button(item.name) { run("Merging") { _ = try await sync.merge(item.name) } }
+                Button(item.name) { merging = item.name }
             }
         } label: { Label("Merge into This Branch", systemImage: "arrow.triangle.merge") }
         if let link = pullRequestPage { Link(destination: link) { Label("Open a Pull Request", systemImage: "arrow.triangle.pull") } }
@@ -154,6 +165,15 @@ struct GitHubView: View {
                 TileRow(url.lastPathComponent, folder.isEmpty ? nil : folder, look.symbol, look.color)
                 Chip(word, color)
             }
+        }
+    }
+
+    private var leftOut: Set<String> { sendsSecrets ? [] : Set(changes.secrets) }
+
+    private func merge(_ other: String) {
+        run("Merging") {
+            let new = try await sync.merge(other)
+            note = (new.isEmpty ? ["\(branch) already has everything from \(other)."] : ["\(other) is merged into \(branch)."] + new.notes).joined(separator: "\n")
         }
     }
 
@@ -170,13 +190,20 @@ struct GitHubView: View {
     }
 
     private func refresh() {
-        (repository, branch) = (sync.repository, sync.branch ?? "")
-        changes = (try? sync.status()) ?? .init()
+        Task { await compare() }
+    }
+
+    /// Finding the changes reads files, so it happens away from the screen's thread.
+    private func compare() async {
+        let sync = sync
+        let (name, now, new) = await Task.detached(priority: .userInitiated) { (sync.repository, sync.branch ?? "", (try? sync.status()) ?? .init()) }.value
+        (repository, branch, changes) = (name, now, new)
     }
 
     private func loadBranches() async {
-        refresh()
+        await compare()
         guard repository != nil else { return }
+        isPublic = try? await sync.isPublic()
         branches = (try? await sync.recentBranches().filter { $0.name != GitHubSync.reportBranch }) ?? branches
         hasNews = (try? await sync.hasNews()) ?? false
         guard hasNews, let here = sync.syncedVersion, let all = try? await sync.history() else { return waiting = [] }
@@ -190,7 +217,7 @@ struct GitHubView: View {
         Task {
             do { try await work() } catch GitHubSync.SyncError.conflicts(let files) { conflicts = files } catch { note = error.localizedDescription }
             NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
-            busy = nil
+            (busy, sendsSecrets) = (nil, false)
             await loadBranches()
         }
     }
@@ -198,7 +225,7 @@ struct GitHubView: View {
     private func pull(_ preference: GitHubSync.Preference, thenBuild: Bool = false) {
         run("Getting the code") {
             let new = try await sync.pull(preference)
-            note = new.isEmpty ? "You already have the newest code." : "\(new.added.count) new, \(new.changed.count) changed, \(new.deleted.count) deleted."
+            note = ([new.isEmpty ? "You already have the newest code." : "\(new.added.count) new, \(new.changed.count) changed, \(new.deleted.count) deleted."] + new.notes).joined(separator: "\n")
             if thenBuild { workspace.startBuild() }
         }
     }
@@ -213,11 +240,20 @@ struct GitHubView: View {
 /// The branch and what can be done with it, at the top of the page.
 private struct BranchBar<Items: View>: ViewModifier {
     let isShown: Bool
+    @Binding var merging: String?
+    let branch: String, merge: (String) -> Void
     @ViewBuilder let items: () -> Items
     func body(content: Content) -> some View {
         content.toolbar {
             // The whole item is left out. An empty one would still be a circle of glass.
-            if isShown { ToolbarItem(placement: .navigationBarTrailing) { Menu { items() } label: { Label("Branches", systemImage: "arrow.triangle.branch") } } }
+            if isShown {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu { items() } label: { Label("Branches", systemImage: "arrow.triangle.branch") }
+                        .confirmationDialog("Merge \(merging ?? "") into \(branch)?", isPresented: .init(get: { merging != nil }, set: { if !$0 { merging = nil } }), titleVisibility: .visible, presenting: merging) { other in
+                            Button("Merge") { merge(other) }
+                        } message: { _ in Text("This changes the branch \(branch) on GitHub right away, for everyone who uses it. Then the result comes here.") }
+                }
+            }
         }
     }
 }
@@ -280,7 +316,8 @@ struct ChangeView: View {
                 NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
                 await load()
                 // Without changes the file is no longer in the list.
-                if (try? workspace.sync.status())?.changed.contains(path) == false { dismiss() }
+                let sync = workspace.sync
+                if await Task.detached(operation: { (try? sync.status())?.changed.contains(path) == false }).value { dismiss() }
             } catch {
                 await load()
                 note = error.localizedDescription

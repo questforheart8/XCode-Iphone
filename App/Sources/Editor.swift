@@ -11,11 +11,16 @@ final class EditorDocument: ObservableObject {
 
     let url: URL
     @Published private(set) var problem: String?
+    /// The file changed elsewhere while there was unsaved text here. The person chooses which one stays.
+    @Published private(set) var hasConflict = false
     /// Goes up when the text changed outside the editor, so the view must take it over.
     @Published private(set) var version = 0
-    private(set) var text = ""
+    var text: String { content.text }
+    /// Gets the text before and after each change.
+    var onEdit: (String, String) -> Void = { _, _ in }
+    private var content = OpenText()
     private let scope: FileScope
-    private var saved = "", saving: Task<Void, Never>?, observers: [NSObjectProtocol] = []
+    private var saving: Task<Void, Never>?, observers: [NSObjectProtocol] = []
 
     init(_ url: URL, in project: URL) {
         (self.url, scope) = (url, FileScope(project))
@@ -34,29 +39,37 @@ final class EditorDocument: ObservableObject {
 
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
+    /// Does something with the text, and tells who shows it.
+    private func update(showing: Bool = true, _ work: (inout OpenText) throws -> Void) rethrows {
+        let before = content.text
+        defer {
+            if hasConflict != (content.other != nil) { hasConflict = content.other != nil }
+            if content.text != before {
+                if showing { version += 1 }
+                onEdit(before, content.text)
+            }
+        }
+        try work(&content)
+    }
+
     /// Takes over changes made elsewhere, for example by a pull, unless there is unsaved text here.
     func load() {
-        guard text == saved else { return }
         do {
-            let new = try scope.text(of: url)
-            guard new != text || version == 0 else { return }
-            (text, saved, problem) = (new, new, nil)
-            version += 1
-        } catch {
-            problem = error.localizedDescription
-        }
+            let file = try scope.text(of: url)
+            update { _ = $0.found(file) }
+            problem = nil
+        } catch { problem = error.localizedDescription }
     }
 
     /// Takes a text made by a command, such as tidying up, and shows it.
     func replace(with new: String) {
         guard new != text else { return }
-        text = new
-        version += 1
+        update { $0.text = new }
         save()
     }
 
     func change(to new: String) {
-        text = new
+        update(showing: false) { $0.text = new }
         saving?.cancel()
         saving = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 800_000_000)
@@ -66,17 +79,22 @@ final class EditorDocument: ObservableObject {
 
     func save() {
         saving?.cancel()
-        guard text != saved else { return }
+        guard content.text != content.saved else { return }
         do {
-            // A file that was deleted or moved meanwhile must not come back.
-            guard FileManager.default.fileExists(atPath: url.path) else { throw FileScope.ScopeError.missing(scope.relative(url)) }
+            // A file that was deleted or moved meanwhile must not come back, and one that was changed must not be replaced.
+            let file = try scope.text(of: url)
+            var mustWrite = false
+            update { mustWrite = $0.shouldWrite(over: file) }
+            guard mustWrite else { return }
             try scope.write(text, to: url)
-            (saved, problem) = (text, nil)
+            update { $0.didWrite() }
+            problem = nil
             NotificationCenter.default.post(name: Self.didSave, object: nil)
-        } catch {
-            problem = error.localizedDescription
-        }
+        } catch { problem = error.localizedDescription }
     }
+
+    func keepMine() { update { $0.keepMine() }; save() }
+    func takeFile() { update { $0.takeFile() } }
 }
 
 struct EditorView: View {
@@ -88,6 +106,9 @@ struct EditorView: View {
     @State private var newName = ""
     @State private var uses = CodeTools.Uses()
     @State private var isRenaming = false
+    @State private var isDiscarding = false
+    /// The last renaming, for as long as it can be taken back.
+    @State private var renaming: CodeTools.Renaming?
     @State private var note: String?
     private let url: URL, isPane: Bool
 
@@ -120,6 +141,21 @@ struct EditorView: View {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).ink(.orange).padding(10).frame(maxWidth: .infinity)
                     .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous)).padding(.horizontal, 8)
             }
+            if document.hasConflict {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("This file was changed elsewhere while you were typing. Your text isn't saved yet.", systemImage: "arrow.triangle.branch").font(.footnote)
+                    HStack(spacing: 10) {
+                        Button("Keep Mine", action: document.keepMine).pageButton(isMain: true)
+                        Button("Use the Other Version") { isDiscarding = true }.pageButton()
+                            .confirmationDialog("Use the other version?", isPresented: $isDiscarding, titleVisibility: .visible) {
+                                Button("Discard My Text", role: .destructive, action: document.takeFile)
+                            } message: { Text("What you typed since the last save is lost.") }
+                    }
+                    .buttonBorderShape(.capsule)
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous)).padding(.horizontal, 8)
+            }
             CodeEditor(document: document, version: document.version, fontSize: fontSize, issues: issues, completion: workspace.completion, jump: jump,
                        onDefinition: showDefinition, onRename: askForName)
                 // The text goes on behind the glass bars.
@@ -132,11 +168,12 @@ struct EditorView: View {
             Button("Rename", action: rename)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("\(uses.places) places in \(uses.files) files. Everything with this name changes, even if it belongs to something else.")
+            Text("\(uses.places) places in \(uses.files) files. Everything with this name changes, even if it belongs to something else. You can undo it from the Edit menu.")
         }
         .alert("No Results", isPresented: .init(get: { note != nil }, set: { if !$0 { note = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(note ?? "") }
+        .onAppear { document.onEdit = { [weak workspace] in workspace?.moveIssues(in: url, from: $0, to: $1) } }
         .onDisappear { document.save() }
         .task { await workspace.loadCompletion() }
     }
@@ -157,6 +194,7 @@ struct EditorView: View {
         Button { NotificationCenter.default.post(name: CodeTextView.find, object: url) } label: { Label("Find and Replace", systemImage: "magnifyingglass") }
         Button { document.replace(with: CodeTools.indented(document.text, fileExtension: url.pathExtension)) } label: { Label("Tidy Indentation", systemImage: "text.alignleft") }
             .disabled(!Highlighter.canColor(url.pathExtension))
+        if renaming != nil { Button(action: undoRenaming) { Label("Undo Renaming Everywhere", systemImage: "arrow.uturn.backward") } }
     }
 
     // MARK: Names
@@ -186,7 +224,14 @@ struct EditorView: View {
     }
 
     private func rename() {
-        workspace.app.attempt { try CodeTools.rename(renamed, to: newName, in: workspace.folder) }
+        workspace.app.attempt { renaming = try CodeTools.rename(renamed, to: newName, in: workspace.folder) }
+        NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
+    }
+
+    private func undoRenaming() {
+        NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
+        workspace.app.attempt { try renaming?.undo() }
+        renaming = nil
         NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
     }
 
@@ -364,7 +409,28 @@ final class CodeTextView: UITextView, UITextViewDelegate {
     var url: URL?
     var completion = CompletionIndex()
     var fontSize = 0.0 { didSet { if fontSize != oldValue { applyFont() } } }
-    var issues: [Int: Diagnostic] = [:] { didSet { if issues != oldValue { gutter.setNeedsDisplay() } } }
+    var issues: [Int: Diagnostic] = [:] {
+        didSet {
+            guard issues != oldValue else { return }
+            gutter.setNeedsDisplay()
+            accessibilityCustomRotors = issues.isEmpty ? [] : [issueRotor]
+            accessibilityHint = issues.isEmpty ? nil : "Has \(issues.count == 1 ? "1 issue" : "\(issues.count) issues"). Use the rotor to go to them."
+        }
+    }
+    /// VoiceOver can't see the marks beside the lines, so it goes from one to the next with the rotor.
+    private lazy var issueRotor = UIAccessibilityCustomRotor(name: "Issues") { [weak self] search in
+        guard let self else { return nil }
+        let lines = self.issues.keys.sorted(), isNext = search.searchDirection == .next
+        let here = search.currentItem.targetRange.map { self.line(at: self.offset(from: self.beginningOfDocument, to: $0.start)) } ?? (isNext ? 0 : Int.max)
+        guard let found = isNext ? lines.first(where: { $0 > here }) : lines.last(where: { $0 < here }), let issue = self.issues[found], found <= self.lineStarts.count,
+              let start = self.position(from: self.beginningOfDocument, offset: self.lineStarts[found - 1]) else { return nil }
+        let last = found < self.lineStarts.count ? self.lineStarts[found] - 1 : (self.text as NSString).length
+        let end = self.position(from: self.beginningOfDocument, offset: last) ?? start
+        self.show(line: found)
+        // The line is read first, and then what is wrong with it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { Live.say((issue.severity == .error ? "Error: " : "Warning: ") + issue.message, isWaiting: true) }
+        return UIAccessibilityCustomRotorItemResult(targetElement: self, targetRange: self.textRange(from: start, to: end))
+    }
 
     private let fileExtension: String
     private let gutter = Gutter()

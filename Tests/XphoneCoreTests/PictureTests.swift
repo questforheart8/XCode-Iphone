@@ -45,6 +45,12 @@ final class PictureTests: XCTestCase {
         XCTAssertThrowsError(try SVG(Data("nothing".utf8)))
     }
 
+    func testLimitsRepeatedShapes() throws {
+        let body = (1...8).map { level in "<g id=\"g\(level)\">" + (0..<10).map { _ in level == 1 ? "<rect width=\"1\" height=\"1\"/>" : "<use href=\"#g\(level - 1)\"/>" }.joined() + "</g>" }
+        XCTAssertThrowsError(try pdf("<defs>\(body.joined())</defs><use href=\"#g8\"/>")) { XCTAssertEqual(($0 as? SVG.Unsupported)?.what, "too many shapes") }
+        XCTAssertNoThrow(try pdf("<defs>\(body.joined())</defs><use href=\"#g3\"/>"))
+    }
+
     func testIconComposer() throws {
         try write("App.icon/Assets/a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect width=\"100\" height=\"100\" fill=\"red\"/></svg>")
         try write("App.icon/icon.json", """

@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var token = ""
     @State private var isImporting = false
     @State private var isRemoving = false
+    @State private var isForgetting = false
 
     private var freeSpace: String? {
         let values = try? AppModel.projectsFolder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -87,7 +88,7 @@ struct SettingsView: View {
             }
         } header: { Text("iOS SDK") } footer: {
             if app.sdk != .ready {
-                Text("Apple doesn't allow others to share its SDK, so you download it yourself. You can delete the file afterwards. Keep Xphone open while it works.\(freeSpace.map { " Free space: \($0)." } ?? "")")
+                Text("Apple doesn't allow others to share its SDK, so you download it yourself. Take it only from Apple's site: Xphone checks that the file is whole and the right version, but iOS has no way to check Apple's signature on it. You can delete the file afterwards. Keep Xphone open while it works.\(freeSpace.map { " Free space: \($0)." } ?? "")")
             }
         }
     }
@@ -96,7 +97,11 @@ struct SettingsView: View {
         Section {
             if app.hasToken {
                 TileRow("Token", "Saved in this iPhone's keychain", "key.fill", .indigo)
-                Button("Remove Token", role: .destructive) { app.save(token: "") }
+                Link("See Your Tokens on GitHub", destination: URL(string: "https://github.com/settings/\(isWide ? "tokens" : "personal-access-tokens")")!)
+                Button("Remove Token", role: .destructive) { isForgetting = true }
+                    .confirmationDialog("Remove the token?", isPresented: $isForgetting, titleVisibility: .visible) {
+                        Button("Remove", role: .destructive) { app.save(token: "") }
+                    } message: { Text("Xphone forgets it, and can't send code until you add another. The token itself goes on working until you also delete it on GitHub.") }
             } else {
                 Link(destination: GitHubSync.tokenPage) { TileRow(title: "Create a Token on GitHub", detail: "Choose \"Only select repositories\" and your app's repositories") { IconTile("1.circle.fill", .indigo) } }
                 HStack(spacing: 14) {
@@ -105,8 +110,15 @@ struct SettingsView: View {
                     if !token.isEmpty { Button("Save") { app.save(token: token); token = "" }.fontWeight(.semibold) }
                 }
             }
-        } header: { Text("GitHub") } footer: { Text("The token stays on this iPhone. It can only read and write code and pull requests in the repositories that you pick.") }
+        } header: { Text("GitHub") } footer: {
+            if app.hasToken, isWide {
+                Text("The token stays on this iPhone. This is one of GitHub's older kind, which often opens all your repositories. A token made with the link above, after you remove this one, opens only those that you pick.").ink(.orange)
+            } else { Text("The token stays on this iPhone. A token made with GitHub's page opens only the repositories that you pick there, and only their code and pull requests.") }
+        }
     }
+
+    /// Tokens of the newer kind start with `github_pat_`.
+    private var isWide: Bool { app.token?.hasPrefix("github_pat_") == false }
 }
 
 /// The blue check that closes a page on iOS 26, and the word before that.

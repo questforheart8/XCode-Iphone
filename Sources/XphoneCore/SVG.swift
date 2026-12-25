@@ -21,6 +21,14 @@ struct SVG {
     let width: Double, height: Double
     private let root: Node, ids: [String: Node], rules: [(selector: String, values: [String: String])]
     private let view: Matrix
+    /// Counts what was drawn. A few lines of SVG can repeat themselves into millions of shapes.
+    private final class Counter { var parts = 0 }
+    private let counter = Counter()
+    static let mostParts = 50_000
+    private func count(_ parts: Int = 1) throws {
+        counter.parts += parts
+        guard counter.parts <= Self.mostParts else { throw Unsupported(what: "too many shapes") }
+    }
     /// Draws everything in one colour, as an icon's layer may ask for.
     var tint: Color?
 
@@ -52,6 +60,7 @@ struct SVG {
     /// Draws the picture with its top left corner at the start of `matrix`, which turns SVG's downward y axis as needed.
     func draw(on canvas: PDFCanvas, _ matrix: Matrix) throws {
         let full = view.then(matrix)
+        counter.parts = 0
         canvas.add("q")
         canvas.add(matrix.text + " cm")
         canvas.add("0 0 \(PDFCanvas.text(width)) \(PDFCanvas.text(height)) re W n")
@@ -234,6 +243,7 @@ struct SVG {
     private func draw(_ node: Node, _ parent: Style, _ canvas: PDFCanvas, _ place: Matrix, depth: Int) throws {
         // Things that contain themselves would go on for ever.
         guard depth < 60 else { throw Unsupported(what: "parts that contain themselves") }
+        try count()
         guard !Self.ignored.contains(node.name), !node.name.contains(":") else { return }
         let all = attributes(of: node)
         guard all["display"] != "none" else { return }
@@ -339,7 +349,9 @@ struct SVG {
         func collect(_ node: Node, _ matrix: Matrix, _ parent: Style, depth: Int) throws {
             guard depth < 20, attributes(of: node)["display"] != "none" else { return }
             let style = try self.style(of: node, parent), matrix = Matrix(svg: node.values["transform"] ?? "").then(matrix)
+            try count()
             if let path = try path(of: node) {
+                try count(path.parts.count / 100)
                 all.append(path, matrix)
                 isEvenOdd = isEvenOdd || style.clipsEvenOdd
             } else if node.name == "use", let target = node.link.flatMap({ ids[$0] }) {
@@ -366,6 +378,8 @@ struct SVG {
 
     private func paint(_ path: VectorPath, _ style: Style, _ canvas: PDFCanvas, _ place: Matrix) throws {
         guard !path.parts.isEmpty else { return }
+        // Long outlines that are used again and again add up as well.
+        try count(path.parts.count / 100)
         let text = path.pdf
         switch style.fill {
         case .none: break

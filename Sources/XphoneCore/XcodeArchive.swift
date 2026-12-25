@@ -22,8 +22,9 @@ public struct XcodeArchive {
         self.decompress = decompress
     }
 
-    /// Writes `iPhoneOS.sdk` and `lib` into `folder`. `progress` gets a value from 0 to 1.
-    public func extractSDK(to folder: URL, isCancelled: () -> Bool = { false }, progress: (Double) -> Void) throws {
+    /// Writes `iPhoneOS.sdk` and `lib` into `folder`. `progress` gets a value from 0 to 1. `check` gets the SDK's
+    /// description early, and stops everything by throwing.
+    public func extractSDK(to folder: URL, check: @escaping (URL) throws -> Void = { _ in }, isCancelled: () -> Bool = { false }, progress: (Double) -> Void) throws {
         defer { try? file.close() }
         let content = try contentRange()
         try file.seek(toOffset: content.lowerBound)
@@ -31,7 +32,7 @@ public struct XcodeArchive {
         let chunkSize = try read(8).big64(0)
         guard chunkSize > 0, chunkSize <= 1 << 28 else { throw ArchiveError.damaged("the chunk size is invalid") }
 
-        let files = CPIOReader(root: folder)
+        let files = CPIOReader(root: folder, check: check)
         var position = content.lowerBound + 12, size = chunkSize
         while size == chunkSize, !files.isFinished {
             if isCancelled() { throw CancellationError() }
@@ -148,7 +149,10 @@ final class CPIOReader {
     private var current: (target: URL?, kind: Int, remaining: Int, handle: FileHandle?, link: Data)?
     private var hardLinks: [String: URL] = [:]
 
-    init(root: URL) { self.root = root }
+    /// Called with the SDK's description as soon as it is there, long before the end of the archive.
+    private let check: (URL) throws -> Void
+
+    init(root: URL, check: @escaping (URL) throws -> Void = { _ in }) { (self.root, self.check) = (root, check) }
 
     static let sdkMarker = "/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/"
     static let toolchainMarker = "/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/"
@@ -253,6 +257,7 @@ final class CPIOReader {
 
     private func close(_ file: (target: URL?, kind: Int, remaining: Int, handle: FileHandle?, link: Data)) throws {
         try file.handle?.close()
+        if let target = file.target, target.path == root.appendingPathComponent("iPhoneOS.sdk/SDKSettings.json").path { try check(target) }
         guard file.kind == 0o120000, let target = file.target else { return }
         let destination = String(decoding: file.link, as: UTF8.self)
         // A link must stay inside the SDK.
@@ -271,7 +276,9 @@ final class CPIOReader {
     }
 
     private func octal(_ offset: Int, _ count: Int) throws -> Int {
-        guard let value = Int(text(offset, count), radix: 8) else {
+        let digits = text(offset, count)
+        // `Int` would also take a sign.
+        guard digits.utf8.allSatisfy({ (0x30...0x37).contains($0) }), let value = Int(digits, radix: 8) else {
             throw ArchiveError.damaged("the archive inside is invalid")
         }
         return value

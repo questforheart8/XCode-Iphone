@@ -17,6 +17,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var projects: [URL] = []
     @Published private(set) var sdk = SDKStore.Status.missing
     @Published private(set) var sdkWork: Work?
+    /// The name of the project that is being brought in.
+    @Published private(set) var importing: String?
     @Published private(set) var hasToken = false
     @Published var notice: Notice?
     @Published var sharing: Export?
@@ -37,7 +39,7 @@ final class AppModel: ObservableObject {
 
     private(set) var token: String?
     private var workspaces: [String: Workspace] = [:]
-    private var stop: StopFlag?
+    private var stop: StopFlag?, awakeCount = 0
     private(set) lazy var terminal = TerminalModel(host: self)
 
     init() {
@@ -64,7 +66,8 @@ final class AppModel: ObservableObject {
 
     func reload() {
         let scope = FileScope(Self.projectsFolder)
-        let new = ((try? scope.children(of: scope.root)) ?? []).filter { scope.isFolder($0) }
+        // iOS makes an Inbox folder here when another app hands over a file.
+        let new = ((try? scope.children(of: scope.root)) ?? []).filter { scope.isFolder($0) && $0.lastPathComponent != Self.inbox }
         guard new != projects else { return }
         projects = new
         XphoneShortcuts.updateAppShortcutParameters()
@@ -107,8 +110,11 @@ final class AppModel: ObservableObject {
         news = found
     }
 
+    private static let inbox = "Inbox"
+
     /// A folder name that isn't taken.
     private func place(for name: String) -> URL {
+        let name = name == Self.inbox ? "Inbox Project" : name
         var target = Self.projectsFolder.appendingPathComponent(name), number = 2
         while FileManager.default.fileExists(atPath: target.path) {
             target = Self.projectsFolder.appendingPathComponent("\(name) \(number)")
@@ -119,21 +125,24 @@ final class AppModel: ObservableObject {
 
     /// Brings in a project folder or a zip. The original stays where it is.
     func importProject(_ source: URL) {
-        attempt {
-            let isScoped = source.startAccessingSecurityScopedResource()
-            defer { if isScoped { source.stopAccessingSecurityScopedResource() } }
-            let fm = FileManager.default
-            if source.pathExtension.lowercased() == "zip" {
-                let staging = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                defer { try? fm.removeItem(at: staging) }
-                let unpacked = try Unzip.unpack(source, to: staging)
-                let name = unpacked == staging ? source.deletingPathExtension().lastPathComponent : unpacked.lastPathComponent
-                try fm.moveItem(at: unpacked, to: place(for: name))
-            } else {
-                try fm.copyItem(at: source, to: place(for: source.lastPathComponent))
-            }
+        guard importing == nil else { return show(Workspace.Problem(text: "Wait until \(importing ?? "the other project") is here.")) }
+        importing = source.deletingPathExtension().lastPathComponent
+        Task {
+            do {
+                let (staging, project) = try await Task.detached(priority: .userInitiated) { try Live.reading(source) { try Project.bringIn($0) } }.value
+                defer { try? FileManager.default.removeItem(at: staging) }
+                try FileManager.default.moveItem(at: project, to: place(for: project.lastPathComponent))
+            } catch { show(error, title: "The project wasn't imported") }
+            importing = nil
+            cleanInbox(source)
             reload()
         }
+    }
+
+    /// Files from other apps can come as copies, which aren't needed any more.
+    private func cleanInbox(_ file: URL) {
+        let folder = Self.projectsFolder.appendingPathComponent(Self.inbox).resolvingSymlinksInPath().path
+        if file.resolvingSymlinksInPath().path.hasPrefix(folder + "/") { try? FileManager.default.removeItem(at: file) }
     }
 
     func delete(_ project: URL) {
@@ -192,6 +201,7 @@ final class AppModel: ObservableObject {
                 }
             }
             finishSDKWork()
+            cleanInbox(file)
             if sdk == .needsPreparing { prepareSDK() }
         }
     }
@@ -234,6 +244,7 @@ final class AppModel: ObservableObject {
     /// Keeps the screen on during long work, and lets it go on if the person leaves the app. Before iOS 26, that is only for
     /// about half a minute.
     func awake<T>(_ title: String, stop: (() -> Void)? = nil, _ work: () async throws -> T) async rethrows -> T {
+        awakeCount += 1
         UIApplication.shared.isIdleTimerDisabled = true
         var task = UIBackgroundTaskIdentifier.invalid
         task = UIApplication.shared.beginBackgroundTask {
@@ -241,7 +252,9 @@ final class AppModel: ObservableObject {
             task = .invalid
         }
         defer {
-            UIApplication.shared.isIdleTimerDisabled = false
+            // Something else may still be going on.
+            awakeCount -= 1
+            UIApplication.shared.isIdleTimerDisabled = awakeCount > 0
             if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
         }
         return try await BackgroundWork.shared.run(title, stop: stop, work)
@@ -259,15 +272,21 @@ final class AppModel: ObservableObject {
 
     /// Reads a crash file, and offers it as a report for the project it belongs to.
     func readCrash(_ file: URL, for chosen: Workspace? = nil) {
-        attempt {
-            let isScoped = file.startAccessingSecurityScopedResource()
-            defer { if isScoped { file.stopAccessingSecurityScopedResource() } }
-            let crash = try CrashReport(Data(contentsOf: file))
-            let match = chosen ?? projects.first { (try? Project.read($0))?.bundleIdentifier == crash.bundleIdentifier }.map(workspace)
-            guard let workspace = match else {
-                throw FileScope.ScopeError.missing("A project with the bundle ID \(crash.bundleIdentifier)")
-            }
-            report = ReportRequest(.crash(crash, log: "", source: try? workspace.sync.reportSource(), versions: Live.versions, project: workspace.folder), workspace)
+        let projects = projects
+        Task {
+            defer { cleanInbox(file) }
+            do {
+                // Every project may have to be read to find the right one.
+                let (crash, match) = try await Task.detached(priority: .userInitiated) {
+                    let crash = try Live.reading(file) { try CrashReport(Data(contentsOf: $0)) }
+                    return (crash, projects.first { (try? Project.read($0))?.bundleIdentifier == crash.bundleIdentifier })
+                }.value
+                guard let workspace = chosen ?? match.map(workspace) else {
+                    throw FileScope.ScopeError.missing("A project with the bundle ID \(crash.bundleIdentifier)")
+                }
+                let sync = workspace.sync, source = await Task.detached { try? sync.reportSource() }.value
+                report = ReportRequest(.crash(crash, log: "", source: source, versions: Live.versions, project: workspace.folder), workspace)
+            } catch { show(error) }
         }
     }
 }

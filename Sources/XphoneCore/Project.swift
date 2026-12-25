@@ -58,6 +58,8 @@ public struct Project: Equatable, Sendable {
     /// Swift packages and frameworks of the project, each after the ones it needs. They become part of the app itself.
     public var libraries: [Project] = []
     public var extensions: [Project] = []
+    /// The folder that is open. Files that lead out of it are left out.
+    var scope: FileScope?
     /// Makes the app save what it prints to a file, because Xphone can't see another app's messages.
     public var keepsLog = false
     /// Uses the project's Debug settings instead of the Release ones.
@@ -108,14 +110,14 @@ public struct Project: Equatable, Sendable {
         var project: Project
         if let (file, xcode) = try xcodeProject(in: root, debug: debug) {
             let base = file.deletingLastPathComponent()
-            project = try Project(xcode, root: base)
+            project = try Project(xcode, root: base, inside: FileScope(root))
             var products = xcode.packageProducts, frameworks: Set<String> = []
 
             func add(frameworks ids: [String]) throws {
                 for id in ids where frameworks.insert(id).inserted {
-                    let target = try XcodeProject(file, target: id, debug: debug)
+                    let target = try XcodeProject(file, in: root, target: id, debug: debug)
                     try add(frameworks: target.frameworkTargets)
-                    var library = try Project(target, root: base)
+                    var library = try Project(target, root: base, inside: FileScope(root))
                     library.kind = .library
                     library.headerFolders = try headerFolders(in: root)
                     products += target.packageProducts
@@ -124,10 +126,10 @@ public struct Project: Equatable, Sendable {
             }
             try add(frameworks: xcode.frameworkTargets)
             for id in xcode.extensionTargets {
-                let target = try XcodeProject(file, target: id, debug: debug)
+                let target = try XcodeProject(file, in: root, target: id, debug: debug)
                 try add(frameworks: target.frameworkTargets)
                 products += target.packageProducts
-                var part = try Project(target, root: base)
+                var part = try Project(target, root: base, inside: FileScope(root))
                 part.kind = .appExtension
                 part.headerFolders = try headerFolders(in: root)
                 project.extensions.append(part)
@@ -142,6 +144,7 @@ public struct Project: Equatable, Sendable {
             let name = name ?? root.lastPathComponent
             project = Project(name: name, displayName: name, bundleIdentifier: defaultIdentifier(for: name),
                               deploymentTarget: defaultDeploymentTarget)
+            project.scope = FileScope(root)
             try project.add(folder: root, excluding: [])
             if debug { project.defineDebug() }
         }
@@ -166,6 +169,7 @@ public struct Project: Equatable, Sendable {
                   deploymentTarget: deploymentTarget)
         kind = .library
         let fm = FileManager.default, scope = FileScope(folder)
+        self.scope = scope
         let root = try scope.resolve(target.path ?? "Sources/" + target.name)
         guard fm.fileExists(atPath: root.path) else {
             throw PackageError.unreadable(manifest.name, "the folder of \(target.name) is missing")
@@ -189,11 +193,16 @@ public struct Project: Equatable, Sendable {
                 resources = inner.resources; generated = inner.generated; imageNames = inner.imageNames; drawings = inner.drawings; colors = inner.colors
             }
         }
-        if !target.resources.isEmpty { resourceBundle = "\(manifest.name)_\(target.name).bundle" }
+        if !target.resources.isEmpty { resourceBundle = "\(manifest.name)_\(target.name).bundle".replacingOccurrences(of: "/", with: "_") }
 
         swiftFlags = target.swiftFlags + ["-swift-version", manifest.usesSwift6 ? "6" : "5", "-package-name", Self.identifier(from: manifest.name)]
         if target.swiftFlags.contains("-enable-experimental-feature") { swiftFlags.append("-enable-builtin-module") }
-        clangFlags = target.clangFlags.map { $0.replacingOccurrences(of: "$TARGET", with: root.path) }
+        clangFlags = target.clangFlags.map { flag in
+            guard flag.hasPrefix("$TARGET/") else { return flag }
+            // A header folder outside the package is replaced by the target's own.
+            let folder = root.appendingPathComponent(String(flag.dropFirst(8)))
+            return scope.contains(folder) ? folder.path : root.path
+        }
         clangFlags += ["-D", "SWIFT_PACKAGE=1"]
         swiftFlags += ["-D", "SWIFT_PACKAGE"]
         frameworks = target.frameworks
@@ -238,7 +247,7 @@ public struct Project: Equatable, Sendable {
     public static func apps(in folder: URL) throws -> [App] {
         let scope = FileScope(folder)
         return try projectFiles(in: scope.root).flatMap { file in
-            ((try? XcodeProject.apps(in: file)) ?? []).map { App(file: scope.relative(file), name: $0) }
+            ((try? XcodeProject.apps(in: file, inside: scope)) ?? []).map { App(file: scope.relative(file), name: $0) }
         }
     }
 
@@ -261,10 +270,10 @@ public struct Project: Equatable, Sendable {
         let root = FileScope(folder).root
         if let app = try chosenApp(in: root) {
             let file = root.appendingPathComponent(app.file)
-            return (file, try XcodeProject(file, app: app.name, debug: debug))
+            return (file, try XcodeProject(file, in: root, app: app.name, debug: debug))
         }
         // Reading it says what is wrong with it.
-        return try projectFiles(in: root).first.map { ($0, try XcodeProject($0)) }
+        return try projectFiles(in: root).first.map { ($0, try XcodeProject($0, in: root)) }
     }
 
     /// Where the project's settings are written down.
@@ -282,11 +291,12 @@ public struct Project: Equatable, Sendable {
         self.deploymentTarget = deploymentTarget
     }
 
-    private init(_ xcode: XcodeProject, root: URL) throws {
+    private init(_ xcode: XcodeProject, root: URL, inside scope: FileScope) throws {
         let name = xcode.setting("PRODUCT_NAME") ?? xcode.targetName
         self.init(name: name, displayName: name,
                   bundleIdentifier: xcode.setting("PRODUCT_BUNDLE_IDENTIFIER") ?? Self.defaultIdentifier(for: name),
                   deploymentTarget: Self.supported(xcode.setting("IPHONEOS_DEPLOYMENT_TARGET")))
+        self.scope = scope
         version = xcode.setting("MARKETING_VERSION") ?? version
         buildNumber = xcode.setting("CURRENT_PROJECT_VERSION") ?? buildNumber
         warnings = xcode.warnings
@@ -297,11 +307,13 @@ public struct Project: Equatable, Sendable {
         }
         frameworks = xcode.frameworks
         if let path = xcode.setting("INFOPLIST_FILE") {
-            let file = root.appendingPathComponent(path)
-            if FileManager.default.fileExists(atPath: file.path) { infoPlist = file }
+            if let file = xcode.file(at: path) {
+                if FileManager.default.fileExists(atPath: file.path) { infoPlist = file }
+            } else { warnings.append(XcodeProject.outside(path)) }
         }
         if let path = xcode.setting("SWIFT_OBJC_BRIDGING_HEADER"), !path.isEmpty {
-            bridgingHeader = root.appendingPathComponent(path)
+            bridgingHeader = xcode.file(at: path)
+            if bridgingHeader == nil { warnings.append(XcodeProject.outside(path)) }
         }
         if xcode.setting("SWIFT_VERSION")?.hasPrefix("6") == true { swiftFlags += ["-swift-version", "6"] }
         let prefix = "INFOPLIST_KEY_"
@@ -371,6 +383,11 @@ public struct Project: Equatable, Sendable {
             warnings.append("\(path) is in the project but the file is missing.")
             return
         }
+        // A link in the project can lead anywhere on the phone that Xphone may read.
+        if let scope, !scope.contains(file) {
+            warnings.append(XcodeProject.outside(path))
+            return
+        }
         if let kind = Self.needsAppleTool[ext] {
             warnings.append("\(path) was left out: \(kind) can't be compiled on iPhone yet.")
         } else if ext == "icon" {
@@ -382,7 +399,7 @@ public struct Project: Equatable, Sendable {
         } else if ext == "xcassets" {
             let catalog = try AssetCatalog(file)
             icon = icon ?? catalog.icon
-            catalog.images.forEach { add($0.source, as: $0.path, from: path) }
+            catalog.images.forEach { if !isStandIn($0.source, path + "/" + $0.source.lastPathComponent) { add($0.source, as: $0.path, from: path) } }
             drawings += catalog.drawings
             darkImages += catalog.darkNames
             templateImages += catalog.templateNames
@@ -402,10 +419,18 @@ public struct Project: Equatable, Sendable {
         } else if name == "Info.plist" || file.path == infoPlist?.path {
             infoPlist = infoPlist ?? file
         } else if !Self.notResources.contains(ext) {
+            if isStandIn(file, path) { return }
             // iOS looks for resources at the top of the app, except .lproj folders.
             let parent = file.deletingLastPathComponent().lastPathComponent
             add(file, as: parent.hasSuffix(".lproj") ? parent + "/" + name : name, from: path)
         }
+    }
+
+    /// Git LFS keeps large files elsewhere and leaves a few lines of text in their place.
+    private mutating func isStandIn(_ file: URL, _ path: String) -> Bool {
+        guard GitHubSync.isPointer(file) else { return false }
+        warnings.append("\(path) was left out: GitHub keeps the real file in Git LFS, which Xphone can't download.")
+        return true
     }
 
     private mutating func add(_ source: URL, as destination: String, from path: String) {

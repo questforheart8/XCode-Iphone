@@ -23,6 +23,8 @@ enum StringCatalog {
         var texts: [String: [String: String]] = [:], forms: [String: [String: Any]] = [:]
         for (key, entry) in try JSONDecoder().decode(Catalog.self, from: data).strings {
             for (language, localization) in entry.localizations ?? [:] {
+                // The language names a folder in the app.
+                guard language.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else { continue }
                 let localization = localization.here
                 if let plural = localization.variations?.plural?.compactMapValues(\.text), let sample = plural["other"] ?? plural.values.first {
                     // The number that decides is the first whole number in the text.

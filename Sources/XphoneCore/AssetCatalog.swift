@@ -150,7 +150,10 @@ public struct AssetCatalog {
 
     private static func items(_ folder: URL) -> [Contents.Item] {
         (contents(folder)?.images ?? []).filter { item in
-            item.filename.map { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) } ?? false
+            // Pictures lie beside this file. Anything else would lead out of the catalog.
+            guard let name = item.filename, !name.contains("/"), [nil, "1x", "2x", "3x"].contains(item.scale) else { return false }
+            let file = folder.appendingPathComponent(name)
+            return FileManager.default.fileExists(atPath: file.path) && (try? FileManager.default.destinationOfSymbolicLink(atPath: file.path)) == nil
         }
     }
 

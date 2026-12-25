@@ -14,6 +14,7 @@ struct CatalogView: View {
     @State private var isImporting = false
     @State private var isNaming = false
     @State private var showsFiles = false
+    @State private var doomed: String?
     @State private var name = ""
     /// Thumbnails are drawn again when something changed.
     @State private var refresh = UUID()
@@ -35,7 +36,10 @@ struct CatalogView: View {
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
-                        Button(role: .destructive) { change { try editor.delete(item) } } label: { Label("Delete", systemImage: "trash") }
+                        Button(role: .destructive) { doomed = item.name } label: { Label("Delete", systemImage: "trash") }
+                    }
+                    .confirmationDialog("Delete \(item.name)?", isPresented: .init(get: { doomed == item.name }, set: { if !$0 { doomed = nil } }), titleVisibility: .visible) {
+                        Button("Delete", role: .destructive) { change { try editor.delete(item) } }
                     }
                 }
             }
@@ -144,6 +148,7 @@ private struct CatalogItemView: View {
     @State private var isPicking = false
     @State private var isImporting = false
     @State private var isDeleting = false
+    @State private var isRemovingDark = false
     @State private var refresh = UUID()
 
     var body: some View {
@@ -207,7 +212,10 @@ private struct CatalogItemView: View {
             replace("Change Light Picture", isDark: false)
             replace(editor.picture(of: item, isDark: true) == nil ? "Add Dark Picture" : "Change Dark Picture", isDark: true)
             if editor.picture(of: item, isDark: true) != nil {
-                Button("Remove Dark Picture", role: .destructive) { change { try editor.setPicture(nil, of: item, isDark: true) } }
+                Button("Remove Dark Picture", role: .destructive) { isRemovingDark = true }
+                    .confirmationDialog("Remove the dark picture?", isPresented: $isRemovingDark, titleVisibility: .visible) {
+                        Button("Remove", role: .destructive) { change { try editor.setPicture(nil, of: item, isDark: true) } }
+                    }
             }
         }
         Section {

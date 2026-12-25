@@ -15,10 +15,14 @@ public struct GitHubSync: Sendable {
         case badName, notConnected, unchanged(String), nothingToPush, pullFirst, unpushed, tooLarge
         case damaged(String), mergeConflict(String)
         case conflicts([String]), service(Int, String), changedAgain
+        case editedMeanwhile(String), inTheWay(String), noCommonStart
         public var errorDescription: String? {
             switch self {
             case .badName: return "Write the repository as owner/name."
             case .notConnected: return "This project isn't connected to GitHub."
+            case .editedMeanwhile(let path): return "\(path) changed here while the code was on its way, so nothing was replaced. Try again."
+            case .inTheWay(let path): return "\(path) on this iPhone is in the way of GitHub's version, so nothing was changed. Move or rename it, then try again."
+            case .noCommonStart: return "The project's note about GitHub can't be read. Connect it to GitHub again."
             case .changedAgain: return "The file changed in the meantime. Look at its changes again."
             case .unchanged(let path): return "\(path) has no changes."
             case .nothingToPush: return "There are no changes to push."
@@ -27,11 +31,11 @@ public struct GitHubSync: Sendable {
             case .mergeConflict(let branch):
                 return "\(branch) and this branch changed the same lines. Merge them on github.com, then pull."
             case .tooLarge: return "This repository has too many files to sync."
-            case .damaged(let path): return "\(path) didn't download correctly. Try again."
+            case .damaged(let path): return "\(path) didn't arrive correctly, so nothing was changed. Try again."
             case .conflicts(let paths):
                 return "Changed both here and on GitHub, so nothing was pulled:\n" + paths.joined(separator: "\n")
                     + "\nPull with --mine to keep yours, or --theirs to take GitHub's."
-            case .service(401, _): return "GitHub didn't accept the access token. Check it in Settings."
+            case .service(401, _): return "GitHub didn't accept the access token. It may have expired or been deleted. Make a new one in Settings."
             case .service(403, let text), .service(429, let text): return "GitHub refused: \(text)"
             case .service(404, _): return "GitHub can't find that. Check the name, and that your token can open it."
             case .service(let code, let text): return "GitHub answered with error \(code): \(text)"
@@ -43,10 +47,15 @@ public struct GitHubSync: Sendable {
 
     public struct Changes: Equatable, Sendable {
         public var added: [String] = [], changed: [String] = [], deleted: [String] = []
+        /// What the person should know about files that couldn't come along.
+        public var notes: [String] = []
         public init(added: [String] = [], changed: [String] = [], deleted: [String] = []) {
             (self.added, self.changed, self.deleted) = (added, changed, deleted)
         }
         public var isEmpty: Bool { added.isEmpty && changed.isEmpty && deleted.isEmpty }
+        public var paths: [String] { added + changed + deleted }
+        /// New or edited files that usually hold keys or passwords.
+        public var secrets: [String] { (added + changed).filter(GitHubSync.looksSecret) }
     }
 
     struct Entry: Codable, Equatable { var sha: String, mode: String }
@@ -72,7 +81,9 @@ public struct GitHubSync: Sendable {
 
     func state() throws -> State {
         guard let data = try? Data(contentsOf: stateFile) else { throw SyncError.notConnected }
-        return try JSONDecoder().decode(State.self, from: data)
+        guard let state = try? JSONDecoder().decode(State.self, from: data), let (owner, repo) = try? Self.parse("\(state.owner)/\(state.repo)"),
+              (owner, repo) == (state.owner, state.repo), state.commit.allSatisfy(\.isHexDigit) else { throw SyncError.noCommonStart }
+        return state
     }
 
     private func save(_ state: State) throws {
@@ -124,7 +135,9 @@ public struct GitHubSync: Sendable {
     func original(_ path: String) async throws -> Data? {
         let state = try state()
         guard let entry = state.files[path] else { return nil }
-        return try await download([(path, entry.sha)], state).first?.1
+        var result: Data?
+        try await download([(path, entry.sha)], state) { result = $2 }
+        return result
     }
 
     /// The lines of a file that changed here since the last sync. Nil if the file isn't text.
@@ -166,6 +179,7 @@ public struct GitHubSync: Sendable {
 
     /// What changed here since the last sync.
     public func status() throws -> Changes {
+        try Self.steps.withLock(recover)
         let state = try state()
         return Self.changes(from: state.files, to: try localFiles(tracked: state.files))
     }
@@ -183,13 +197,23 @@ public struct GitHubSync: Sendable {
     /// Brings in GitHub's changes. If a file changed on both sides and no side is preferred, nothing is touched.
     @discardableResult
     public func pull(_ preference: Preference = .ask) async throws -> Changes {
-        var state = try state()
-        let head = try await head(state)
-        guard head != state.commit else { return Changes() }
-        let remote = try await tree(state, commit: head)
+        let state = try state()
+        return try await pull(preference, from: state, to: state)
+    }
+
+    /// `state` is what this copy matches now. `new` can name another branch. Either all files change, or none.
+    private func pull(_ preference: Preference, from state: State, to new: State) async throws -> Changes {
+        try Self.steps.withLock(recover)
+        var new = new
+        let head = try await head(new)
+        guard head != state.commit else {
+            if new != state { try save(new) }
+            return Changes()
+        }
+        let (remote, leftOut) = try await tree(new, commit: head)
         let local = try localFiles(tracked: state.files.merging(remote) { $1 })
 
-        var result = Changes(), conflicts: [String] = [], downloads: [(String, String)] = []
+        var result = Changes(), conflicts: [String] = [], wanted: [(String, String)] = []
         for path in Set(remote.keys).union(state.files.keys) {
             let theirs = remote[path]?.sha, mine = local[path], base = state.files[path]?.sha
             if theirs == mine || theirs == base { continue }
@@ -198,7 +222,7 @@ public struct GitHubSync: Sendable {
                 if preference == .mine { continue }
             }
             if let theirs {
-                downloads.append((path, theirs))
+                wanted.append((path, theirs))
                 if mine == nil { result.added.append(path) } else { result.changed.append(path) }
             } else {
                 result.deleted.append(path)
@@ -208,29 +232,140 @@ public struct GitHubSync: Sendable {
 
         // Everything is downloaded and checked before the first file changes.
         let scope = FileScope(folder), fm = FileManager.default
-        let targets = try (result.added + result.changed + result.deleted).reduce(into: [String: URL]()) {
-            $0[$1] = try scope.resolve($1)
-        }
-        let bodies = try await download(downloads, state)
-        for (path, data) in bodies {
-            let target = targets[path]!
-            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: target, options: .atomic)
-        }
-        for path in result.deleted { try? fm.removeItem(at: targets[path]!) }
-        state.commit = head
-        state.files = remote
-        try save(state)
+        for path in result.paths { _ = try scope.resolve(path) }
+        let incoming = fm.temporaryDirectory.appendingPathComponent("xphone-get-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: incoming) }
+        try await download(wanted, commit: head, new, to: incoming)
+        try Task.checkCancellation()
+        let pointers = wanted.filter { Self.isPointer(incoming.appendingPathComponent($0.1)) }.map(\.0).sorted()
+        if !pointers.isEmpty { result.notes.append("These files are kept in Git LFS, which Xphone can't get, so only a short note came in their place: " + Self.short(pointers)) }
+        if !leftOut.isEmpty, state.commit.isEmpty { result.notes.append("Links and submodules stay on GitHub only: " + Self.short(leftOut)) }
+
+        (new.commit, new.files) = (head, remote)
+        try replace(wanted, deleted: result.deleted, seen: local, from: incoming, old: state, new: new)
         result.added.sort(); result.changed.sort(); result.deleted.sort()
         return result
     }
 
-    /// Sends the changes to GitHub as one commit. Never replaces work that is only on GitHub.
+    private static func short(_ paths: [String]) -> String {
+        paths.prefix(5).joined(separator: ", ") + (paths.count > 5 ? " and \(paths.count - 5) more" : "")
+    }
+
+    /// Whether a file is only the note that Git LFS leaves in the place of a large file.
+    static func isPointer(_ file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: 42)) == Data("version https://git-lfs.github.com/spec/v1".utf8)
+    }
+
+    // MARK: Changing many files as one step
+
+    /// Only one project at a time changes its files.
+    private static let steps = NSLock()
+
+    /// What is about to change, kept on disk so that it can be taken back, even after iOS ended the app halfway.
+    private struct Plan: Codable { let new: State, incoming: [String], replaced: [String] }
+    private var planFolder: URL { folder.appendingPathComponent(".xphone/step") }
+    private var planFile: URL { planFolder.appendingPathComponent("plan.json") }
+    private var keptFiles: URL { planFolder.appendingPathComponent("old") }
+
+    private func replace(_ files: [(String, String)], deleted: [String], seen: [String: String], from incoming: URL, old: State, new: State) throws {
+        Self.steps.lock()
+        defer { Self.steps.unlock() }
+        let scope = FileScope(folder), fm = FileManager.default
+        // The download took a while. Nothing that was edited since then may be lost.
+        guard try state() == old else { throw SyncError.changedAgain }
+        for path in files.map(\.0) + deleted {
+            let url = try scope.resolve(path), kind = try? fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+            if let sha = seen[path] {
+                guard kind == .typeRegular, try Self.blobName(Data(contentsOf: url)) == sha else { throw SyncError.editedMeanwhile(path) }
+            } else if kind != nil, kind != .typeDirectory { throw SyncError.inTheWay(path) }
+        }
+        let replaced = files.map(\.0).filter { seen[$0] != nil } + deleted.filter { seen[$0] != nil }
+        try? fm.removeItem(at: planFolder)
+        try fm.createDirectory(at: keptFiles, withIntermediateDirectories: true)
+        try JSONEncoder().encode(Plan(new: new, incoming: files.map(\.0), replaced: replaced)).write(to: planFile, options: .atomic)
+        do {
+            // Old files go first, because a folder can take the place of a file.
+            for path in replaced { try move(try scope.resolve(path), to: keptFiles.appendingPathComponent(path)) }
+            for path in deleted { removeEmptyFolders(above: path) }
+            for (path, sha) in files {
+                let url = try scope.resolve(path)
+                var isFolder: ObjCBool = false
+                if fm.fileExists(atPath: url.path, isDirectory: &isFolder), isFolder.boolValue {
+                    guard try fm.contentsOfDirectory(atPath: url.path).isEmpty else { throw SyncError.inTheWay(path) }
+                    try fm.removeItem(at: url)
+                }
+                do { try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) } catch {
+                    var parent = url.deletingLastPathComponent()
+                    while parent.path.count > scope.root.path.count {
+                        if fm.fileExists(atPath: parent.path, isDirectory: &isFolder), !isFolder.boolValue { throw SyncError.inTheWay(scope.relative(parent)) }
+                        parent.deleteLastPathComponent()
+                    }
+                    throw error
+                }
+                try fm.copyItem(at: incoming.appendingPathComponent(sha), to: url)
+            }
+            try save(new)
+        } catch {
+            try recover()
+            throw error
+        }
+        try? fm.removeItem(at: planFolder)
+    }
+
+    private func move(_ from: URL, to target: URL) throws {
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: from, to: target)
+    }
+
+    /// Git doesn't know folders, so one that lost its last file goes too.
+    private func removeEmptyFolders(above path: String) {
+        var parts = path.split(separator: "/").dropLast()
+        while !parts.isEmpty {
+            let url = folder.appendingPathComponent(parts.joined(separator: "/"))
+            guard (try? FileManager.default.contentsOfDirectory(atPath: url.path).isEmpty) == true, (try? FileManager.default.removeItem(at: url)) != nil else { return }
+            parts.removeLast()
+        }
+    }
+
+    /// Takes back a step that stopped halfway. The lock must be held.
+    private func recover() throws {
+        let fm = FileManager.default, scope = FileScope(folder)
+        guard let plan = (try? Data(contentsOf: planFile)).flatMap({ try? JSONDecoder().decode(Plan.self, from: $0) }) else { return }
+        // If the new state was saved, only the clean-up is missing.
+        if (try? state()) != plan.new {
+            let kept = Set(plan.replaced.filter { fm.fileExists(atPath: keptFiles.appendingPathComponent($0).path) }), replaced = Set(plan.replaced)
+            for path in plan.incoming where kept.contains(path) || !replaced.contains(path) {
+                let url = try scope.resolve(path)
+                guard !scope.isFolder(url) else { continue }
+                try? fm.removeItem(at: url)
+                removeEmptyFolders(above: path)
+            }
+            for path in kept.sorted() { try move(keptFiles.appendingPathComponent(path), to: try scope.resolve(path)) }
+        }
+        try fm.removeItem(at: planFolder)
+    }
+
+    // MARK: Sending
+
+    /// Files that usually hold keys or passwords, which shouldn't end up in a repository by accident.
+    public static func looksSecret(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent.lowercased(), kind = (name as NSString).pathExtension
+        if [".env.example", ".env.sample", ".env.template"].contains(name) { return false }
+        return name == ".env" || name.hasPrefix(".env.") || [".netrc", ".npmrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"].contains(name)
+            || ["p12", "pfx", "p8", "pem", "key", "keychain", "mobileprovision", "provisionprofile", "cer", "jks", "keystore"].contains(kind)
+            || (["json", "plist", "swift", "txt", "xcconfig", "yml", "yaml"].contains(kind)
+                && ["secret", "credential", "apikey", "api_key", "api-key", "password", "serviceaccount", "service-account"].contains { name.contains($0) })
+    }
+
+    /// Sends the changes to GitHub as one commit, but for the files in `leavingOut`, which stay changes. Never replaces work that is only on GitHub.
     @discardableResult
-    public func push(message: String) async throws -> Changes {
+    public func push(message: String, leavingOut: Set<String> = []) async throws -> Changes {
+        try Self.steps.withLock(recover)
         var state = try state()
         guard !state.commit.isEmpty, try await head(state) == state.commit else { throw SyncError.pullFirst }
-        let changes = try await commit(message, &state)
+        let changes = try await commit(message, &state, leavingOut)
         let _: Nothing = try await send("PATCH", state.git + "/refs/heads/" + Self.escape(state.branch),
                                         ["sha": state.commit, "force": false])
         try save(state)
@@ -240,10 +375,11 @@ public struct GitHubSync: Sendable {
     /// Sends the changes as a new branch that starts where this copy last matched GitHub. This works even when GitHub
     /// has moved on, so work from both sides is kept and can be merged there.
     @discardableResult
-    public func push(message: String, toNewBranch name: String) async throws -> Changes {
+    public func push(message: String, toNewBranch name: String, leavingOut: Set<String> = []) async throws -> Changes {
+        try Self.steps.withLock(recover)
         var state = try state()
         guard !state.commit.isEmpty else { throw SyncError.pullFirst }
-        let changes = try await commit(message, &state)
+        let changes = try await commit(message, &state, leavingOut)
         let _: Nothing = try await send("POST", state.git + "/refs", ["ref": "refs/heads/" + name, "sha": state.commit])
         state.branch = name
         try save(state)
@@ -253,12 +389,15 @@ public struct GitHubSync: Sendable {
     private struct Created: Decodable { let sha: String }
 
     /// Uploads the changes as a commit after `state.commit`, without moving any branch to it.
-    private func commit(_ message: String, _ state: inout State) async throws -> Changes {
-        let changes = Self.changes(from: state.files, to: try localFiles(tracked: state.files))
+    private func commit(_ message: String, _ state: inout State, _ leavingOut: Set<String>) async throws -> Changes {
+        var changes = Self.changes(from: state.files, to: try localFiles(tracked: state.files))
+        changes.added.removeAll(where: leavingOut.contains)
+        changes.changed.removeAll(where: leavingOut.contains)
+        changes.deleted.removeAll(where: leavingOut.contains)
         guard !changes.isEmpty else { throw SyncError.nothingToPush }
-        var files: [String: Data?] = [:]
-        for path in changes.deleted { files.updateValue(nil, forKey: path) }
-        for path in changes.added + changes.changed { files[path] = try Data(contentsOf: folder.appendingPathComponent(path)) }
+        var files: [String: Source] = [:]
+        for path in changes.deleted { files[path] = .deleted }
+        for path in changes.added + changes.changed { files[path] = .file(folder.appendingPathComponent(path)) }
         let (sha, blobs) = try await commit(message, files, after: state.commit, modes: state.files.mapValues(\.mode), state)
         state.commit = sha
         changes.deleted.forEach { state.files[$0] = nil }
@@ -266,31 +405,70 @@ public struct GitHubSync: Sendable {
         return changes
     }
 
-    /// Files without data are deleted.
+    /// Where the new contents of a file are. Files are read one at a time, because together they may not fit in memory.
+    private enum Source {
+        case deleted, data(Data), file(URL)
+        func read() throws -> Data? {
+            switch self {
+            case .deleted: return nil
+            case .data(let data): return data
+            case .file(let url): return try Data(contentsOf: url)
+            }
+        }
+    }
+
     private func commit(
-        _ message: String, _ files: [String: Data?], after parent: String?, modes: [String: String] = [:], _ state: State
+        _ message: String, _ files: [String: Source], after parent: String?, modes: [String: String] = [:], _ state: State, textsInside: Bool = true
     ) async throws -> (String, [String: Entry]) {
         struct Commit: Decodable { let tree: Created }
-        var entries: [[String: Any]] = [], blobs: [String: Entry] = [:]
-        for (path, data) in files.sorted(by: { $0.key < $1.key }) {
-            let mode = modes[path] ?? "100644"
-            var entry: [String: Any] = ["path": path, "mode": mode, "type": "blob", "sha": NSNull()]
-            if let data {
-                let blob: Created = try await send("POST", state.git + "/blobs",
-                                                   ["content": data.base64EncodedString(), "encoding": "base64"])
-                entry["sha"] = blob.sha
-                blobs[path] = Entry(sha: blob.sha, mode: mode)
-            }
-            entries.append(entry)
-        }
-        var body: [String: Any] = ["tree": entries]
+        var blobs: [String: Entry] = [:], entries: [[String: Any]] = [], size = 0, uploads = 0
+        var base: String?
         if let parent {
             let old: Commit = try await get(state.git + "/commits/\(parent)")
-            body["base_tree"] = old.tree.sha
+            base = old.tree.sha
         }
-        let tree: Created = try await send("POST", state.git + "/trees", body)
+        func addTree() async throws {
+            var body: [String: Any] = ["tree": entries]
+            if let base { body["base_tree"] = base }
+            let tree: Created = try await send("POST", state.git + "/trees", body)
+            (base, entries, size) = (tree.sha, [], 0)
+        }
+        let gone = files.filter { if case .deleted = $0.value { return true } else { return false } }.keys.sorted()
+        entries = gone.map { ["path": $0, "mode": modes[$0] ?? "100644", "type": "blob", "sha": NSNull()] }
+        // GitHub can't put a file where the same request still removes a folder, or the other way round.
+        let new = files.keys.filter { !gone.contains($0) }.sorted()
+        if new.contains(where: { path in gone.contains { path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/") } }) { try await addTree() }
+        for path in new {
+            try Task.checkCancellation()
+            guard let data = try files[path]?.read() else { continue }
+            var entry: [String: Any] = ["path": path, "mode": modes[path] ?? "100644", "type": "blob"]
+            let sha = Self.blobName(data)
+            // Texts travel inside the list of files. That saves a request for each, and GitHub allows only so many.
+            if textsInside, data.count < 200_000, !data.contains(0), let text = String(data: data, encoding: .utf8), Data(text.utf8) == data {
+                entry["content"] = text
+                size += data.count
+            } else {
+                // GitHub allows about 80 new things a minute.
+                uploads += 1
+                if uploads > 60 { try await Task.sleep(nanoseconds: 800_000_000) }
+                let blob: Created = try await send("POST", state.git + "/blobs", ["content": data.base64EncodedString(), "encoding": "base64"])
+                guard blob.sha == sha else { throw SyncError.damaged(path) }
+                entry["sha"] = sha
+            }
+            blobs[path] = Entry(sha: sha, mode: modes[path] ?? "100644")
+            entries.append(entry)
+            if size > 2_000_000 || entries.count >= 1000 { try await addTree() }
+        }
+        if !entries.isEmpty { try await addTree() }
+        // GitHub must have understood every text as it is here.
+        let result: Listing = try await get(state.git + "/trees/\(base ?? "")?recursive=1")
+        let there = Dictionary(result.tree.map { ($0.path, $0.sha) }) { $1 }
+        if let wrong = blobs.first(where: { there[$0.key] != $0.value.sha }), !result.truncated {
+            guard textsInside else { throw SyncError.damaged(wrong.key) }
+            return try await commit(message, files, after: parent, modes: modes, state, textsInside: false)
+        }
         let commit: Created = try await send("POST", state.git + "/commits",
-                                             ["message": message, "tree": tree.sha, "parents": parent.map { [$0] } ?? []])
+                                             ["message": message, "tree": base ?? "", "parents": parent.map { [$0] } ?? []])
         return (commit.sha, blobs)
     }
 
@@ -393,7 +571,7 @@ public struct GitHubSync: Sendable {
         do { parent = try await head(reports) } catch SyncError.service(404, _), SyncError.service(409, _) { parent = nil }
         let folder = state.branch.replacingOccurrences(of: "/", with: "-")
         let (commit, _) = try await commit("Report from Xphone for \(state.branch)", [
-            folder + "/report.md": Data(report.text.utf8), folder + "/log.txt": Data(report.log.utf8),
+            folder + "/report.md": .data(Data(report.text.utf8)), folder + "/log.txt": .data(Data(report.log.utf8)),
         ], after: parent, state)
         if parent == nil {
             let _: Nothing = try await send("POST", state.git + "/refs", ["ref": "refs/heads/" + Self.reportBranch, "sha": commit])
@@ -472,12 +650,8 @@ public struct GitHubSync: Sendable {
         guard try status().isEmpty else { throw SyncError.unpushed }
         var new = old
         new.branch = name
-        _ = try await head(new)  // Fails if the branch doesn't exist.
-        try save(new)
-        do { try await pull(.theirs) } catch {
-            try save(old)
-            throw error
-        }
+        // Asks, because a file could be edited while the code is on its way.
+        do { _ = try await pull(.ask, from: old, to: new) } catch SyncError.conflicts { throw SyncError.unpushed }
     }
 
     /// Merges another branch into this one on GitHub, then pulls the result.
@@ -514,12 +688,39 @@ public struct GitHubSync: Sendable {
                 if isFolder.boolValue {
                     if trackedFolders.contains(path) || !ignore.matches(path, isFolder: true) { try scan(target, path + "/") }
                 } else if tracked[path] != nil || !ignore.matches(path, isFolder: false) {
-                    result[path] = Self.blobName(try Data(contentsOf: target, options: .mappedIfSafe))
+                    result[path] = try Self.name(of: target)
                 }
             }
         }
         try scan(folder, "")
         return result
+    }
+
+    /// The name git gives a file's contents. Files that didn't change since the last look aren't read again.
+    private static func name(of file: URL) throws -> String {
+        let facts = try FileManager.default.attributesOfItem(atPath: file.path), now = Date()
+        guard let size = facts[.size] as? NSNumber, let date = facts[.modificationDate] as? Date, let number = facts[.systemFileNumber] as? NSNumber else {
+            return blobName(try Data(contentsOf: file, options: .mappedIfSafe))
+        }
+        let look = Known.Look(size: size.intValue, date: date, number: number.uint64Value)
+        if let sha = known.sha(file.path, look) { return sha }
+        let sha = blobName(try Data(contentsOf: file, options: .mappedIfSafe))
+        // A file that just changed could change again within the same moment, so it is read again next time.
+        if now.timeIntervalSince(date) > 2 { known.keep(file.path, look, sha) }
+        return sha
+    }
+    private static let known = Known()
+    private final class Known: @unchecked Sendable {
+        struct Look: Equatable { let size: Int, date: Date, number: UInt64 }
+        private let lock = NSLock()
+        private var names: [String: (look: Look, sha: String)] = [:]
+        func sha(_ path: String, _ look: Look) -> String? { lock.withLock { names[path].flatMap { $0.look == look ? $0.sha : nil } } }
+        func keep(_ path: String, _ look: Look, _ sha: String) {
+            lock.withLock {
+                if names.count > 50_000 { names = [:] }
+                names[path] = (look, sha)
+            }
+        }
     }
 
     static func blobName(_ data: Data) -> String {
@@ -537,37 +738,68 @@ public struct GitHubSync: Sendable {
         return ref.object.sha
     }
 
-    private func tree(_ state: State, commit: String) async throws -> [String: Entry] {
-        struct Tree: Decodable {
-            struct Item: Decodable { let path: String, mode: String, type: String, sha: String }
-            let tree: [Item], truncated: Bool
-        }
-        let answer: Tree = try await get("repos/\(state.owner)/\(state.repo)/git/trees/\(commit)?recursive=1")
-        guard !answer.truncated else { throw SyncError.tooLarge }
-        // Links and submodules stay as they are on GitHub.
-        let files = answer.tree.filter { $0.type == "blob" && $0.mode != "120000" && !$0.path.hasPrefix(".xphone/") }
-        return Dictionary(files.map { ($0.path, Entry(sha: $0.sha, mode: $0.mode)) }) { $1 }
+    private struct Listing: Decodable {
+        struct Item: Decodable { let path: String, mode: String, type: String, sha: String }
+        let tree: [Item], truncated: Bool
     }
 
-    private func download(_ files: [(String, String)], _ state: State) async throws -> [(String, Data)] {
+    /// The files of a commit, and the links and submodules, which stay as they are on GitHub.
+    private func tree(_ state: State, commit: String) async throws -> ([String: Entry], leftOut: [String]) {
+        let answer: Listing = try await get(state.git + "/trees/\(commit)?recursive=1")
+        guard !answer.truncated else { throw SyncError.tooLarge }
+        let items = answer.tree.filter { $0.type != "tree" && !$0.path.hasPrefix(".xphone/") && $0.path != ".xphone" }
+        let isFile = { (item: Listing.Item) in item.type == "blob" && item.mode != "120000" }
+        return (Dictionary(items.filter(isFile).map { ($0.path, Entry(sha: $0.sha, mode: $0.mode)) }) { $1 }, items.filter { !isFile($0) }.map(\.path).sorted())
+    }
+
+    /// Above this many files, everything comes as one zip. Without a token GitHub allows only 60 requests an hour.
+    static let zipFrom = 40
+
+    /// Puts files into a folder, each named after its contents.
+    private func download(_ files: [(String, String)], commit: String, _ state: State, to target: URL) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        var missing = files
+        if files.count > Self.zipFrom {
+            let archive = target.appendingPathComponent("all.zip"), unpacked = target.appendingPathComponent("all")
+            try await load("GET", "repos/\(state.owner)/\(state.repo)/zipball/\(commit)", nil).write(to: archive)
+            // GitHub can leave files out of the zip or change their line ends. Those are fetched one by one, as is
+            // everything if the zip can't be read.
+            if let folder = try? Unzip.unpack(archive, to: unpacked) {
+                missing = files.filter { path, sha in
+                    let file = folder.appendingPathComponent(path), place = target.appendingPathComponent(sha)
+                    if fm.fileExists(atPath: place.path) { return false }
+                    guard let data = try? Data(contentsOf: file), Self.blobName(data) == sha else { return true }
+                    return (try? fm.moveItem(at: file, to: place)) == nil
+                }
+            }
+            try? fm.removeItem(at: archive)
+            try? fm.removeItem(at: unpacked)
+        }
+        var seen: Set<String> = []
+        try await download(missing.filter { seen.insert($0.1).inserted }, state) { path, sha, data in
+            try data.write(to: target.appendingPathComponent(sha))
+        }
+    }
+
+    private func download(_ files: [(String, String)], _ state: State, _ use: (String, String, Data) throws -> Void) async throws {
         struct Blob: Decodable { let content: String }
-        return try await withThrowingTaskGroup(of: (String, Data).self) { group in
-            var waiting = files[...], result: [(String, Data)] = []
+        try await withThrowingTaskGroup(of: (String, String, Data).self) { group in
+            var waiting = files[...]
             func startNext() {
                 guard let (path, sha) = waiting.popFirst() else { return }
                 group.addTask {
                     let blob: Blob = try await get("repos/\(state.owner)/\(state.repo)/git/blobs/\(sha)")
                     guard let data = Data(base64Encoded: blob.content, options: .ignoreUnknownCharacters),
                           Self.blobName(data) == sha else { throw SyncError.damaged(path) }
-                    return (path, data)
+                    return (path, sha, data)
                 }
             }
             for _ in 0..<8 { startNext() }
-            while let next = try await group.next() {
-                result.append(next)
+            while let (path, sha, data) = try await group.next() {
+                try use(path, sha, data)
                 startNext()
             }
-            return result
         }
     }
 
@@ -578,6 +810,11 @@ public struct GitHubSync: Sendable {
     private func get<T: Decodable>(_ path: String) async throws -> T { try await send("GET", path, nil) }
 
     private func send<T: Decodable>(_ method: String, _ path: String, _ body: [String: Any]?) async throws -> T {
+        let data = try await load(method, path, body)
+        return try JSONDecoder().decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+    }
+
+    private func load(_ method: String, _ path: String, _ body: [String: Any]?) async throws -> Data {
         var request = URLRequest(url: URL(string: "https://api.github.com/" + path)!)
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -594,7 +831,7 @@ public struct GitHubSync: Sendable {
             let text = (try? JSONDecoder().decode(Problem.self, from: data))?.message ?? "no details"
             throw SyncError.service(response.statusCode, text)
         }
-        return try JSONDecoder().decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+        return data
     }
 }
 

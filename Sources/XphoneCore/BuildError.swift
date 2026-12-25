@@ -54,6 +54,9 @@ public struct Diagnostic: Equatable, CustomStringConvertible, Sendable {
         "\((file as NSString).lastPathComponent):\(line):\(column): \(severity.rawValue): \(message)"
     }
 
+    /// The same message beside another line.
+    public func at(line: Int) -> Diagnostic { Diagnostic(file: file, line: line, column: column, severity: severity, message: message) }
+
     public static func parse(_ log: String) -> [Diagnostic] {
         log.split(separator: "\n").compactMap { rawLine in
             let line = String(rawLine)

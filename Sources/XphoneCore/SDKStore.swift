@@ -9,6 +9,8 @@ public struct SDKStore {
     static let preparedModules = ["Swift", "Foundation", "UIKit", "SwiftUI"]
 
     let root: URL
+    /// About what the SDK and the modules made from it take, with some room.
+    var neededSpace: Int64 = 1_000_000_000
     /// Swift's resource folder, which comes with the app.
     let swiftResources: URL
     private let fm = FileManager.default
@@ -54,14 +56,16 @@ public struct SDKStore {
         let parent = root.deletingLastPathComponent()
         let staging = parent.appendingPathComponent(root.lastPathComponent + ".importing")
         try? fm.removeItem(at: staging)  // Left over if iOS closed the app during an import.
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        if let free = Self.freeSpace(at: parent), free < neededSpace { throw ArchiveError.noSpace(free: free, needed: neededSpace) }
+        func check(_ settings: URL) throws {
+            let version = try Self.version(settings: settings)
+            guard version == Self.neededVersion else { throw ArchiveError.wrongSDK(found: version, needed: Self.neededVersion) }
+        }
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         do {
             try XcodeArchive(archive, decompress: decompress)
-                .extractSDK(to: staging, isCancelled: isCancelled, progress: progress)
-            let version = try Self.version(of: staging.appendingPathComponent("iPhoneOS.sdk"))
-            guard version == Self.neededVersion else {
-                throw ArchiveError.wrongSDK(found: version, needed: Self.neededVersion)
-            }
+                .extractSDK(to: staging, check: check, isCancelled: isCancelled, progress: progress)
             if fm.fileExists(atPath: root.path) { try fm.removeItem(at: root) }
             try fm.moveItem(at: staging, to: root)
         } catch {
@@ -95,9 +99,18 @@ public struct SDKStore {
 
     public func remove() throws { try fm.removeItem(at: root) }
 
-    private static func version(of sdk: URL) throws -> String {
+    private static func freeSpace(at folder: URL) -> Int64? {
+        #if canImport(Darwin)
+        return try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        #else
+        return ((try? FileManager.default.attributesOfFileSystem(forPath: folder.path))?[.systemFreeSize] as? NSNumber)?.int64Value
+        #endif
+    }
+
+    private static func version(of sdk: URL) throws -> String { try version(settings: sdk.appendingPathComponent("SDKSettings.json")) }
+    private static func version(settings: URL) throws -> String {
         struct Settings: Decodable { let Version: String }
         return try JSONDecoder().decode(
-            Settings.self, from: Data(contentsOf: sdk.appendingPathComponent("SDKSettings.json"))).Version
+            Settings.self, from: Data(contentsOf: settings)).Version
     }
 }

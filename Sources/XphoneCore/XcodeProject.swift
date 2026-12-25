@@ -41,11 +41,13 @@ struct XcodeProject {
     let infoProperties: Object?
     private var parents: [String: String] = [:]
     private let root: URL
+    /// The folder that is open. Nothing outside it is read or written, whatever the project file says.
+    private let scope: FileScope
 
     /// Everything in a project file by id, and the id of the project itself.
-    private static func load(_ file: URL, debug: Bool = false) throws -> ([String: Object], String) {
+    private static func load(_ file: URL, inside scope: FileScope, debug: Bool = false) throws -> ([String: Object], String) {
         if file.pathExtension != "xcodeproj" {
-            let spec = try XcodeGenSpec(file, debug: debug)
+            let spec = try XcodeGenSpec(file, inside: scope, debug: debug)
             return (spec.objects, spec.projectID)
         }
         let data = try Data(contentsOf: file.appendingPathComponent("project.pbxproj"))
@@ -57,8 +59,8 @@ struct XcodeProject {
     }
 
     /// The names of the app targets that can run on an iPhone. Those that say so come before those that say nothing.
-    static func apps(in file: URL) throws -> [String] {
-        let (objects, project) = try load(file)
+    static func apps(in file: URL, inside scope: FileScope) throws -> [String] {
+        let (objects, project) = try load(file, inside: scope)
         return appTargets(objects, project).map { objects[$0]?["name"] as? String ?? "App" }
     }
 
@@ -73,10 +75,11 @@ struct XcodeProject {
     }
 
     /// `file` is the `.xcodeproj` folder or the `project.yml`. `target` is an id in it. Without one, the app called
-    /// `app` is read, or else the first iPhone app.
-    init(_ file: URL, target wanted: String? = nil, app: String? = nil, debug: Bool = false) throws {
+    /// `app` is read, or else the first iPhone app. `folder` is the open folder, which may be one level up.
+    init(_ file: URL, in folder: URL, target wanted: String? = nil, app: String? = nil, debug: Bool = false) throws {
         root = file.deletingLastPathComponent().standardizedFileURL
-        let (objects, rootID) = try Self.load(file, debug: debug)
+        scope = FileScope(folder)
+        let (objects, rootID) = try Self.load(file, inside: scope, debug: debug)
         self.objects = objects
 
         let project = objects[rootID] ?? [:]
@@ -97,7 +100,7 @@ struct XcodeProject {
             let configuration = Self.configuration(owner, objects, debug: debug)
             if let id = configuration["baseConfigurationReference"] as? String,
                let file = Self.url(of: id, objects, parents, root) {
-                all.merge(Self.settingsFile(file)) { $1 }
+                all.merge(Self.settingsFile(file, inside: scope, &warnings)) { $1 }
             }
             all.merge(Self.settings(owner, objects, debug: debug)) { $1 }
         }
@@ -113,7 +116,7 @@ struct XcodeProject {
 
         for id in target["buildPhases"] as? [String] ?? [] { read(phase: objects[id] ?? [:]) }
         for id in target["fileSystemSynchronizedGroups"] as? [String] ?? [] {
-            guard let folder = url(of: id) else { continue }
+            guard let folder = url(of: id), isInside(folder) else { continue }
             syncedFolders.append(folder)
             for exception in objects[id]?["exceptions"] as? [String] ?? [] {
                 for path in objects[exception]?["membershipExceptions"] as? [String] ?? [] {
@@ -147,7 +150,7 @@ struct XcodeProject {
     /// The capabilities the target asks for, such as `application-groups`.
     var entitlements: [String] {
         var keys = objects[targetID]?["entitlements"] as? [String] ?? []
-        if let path = setting("CODE_SIGN_ENTITLEMENTS"), let data = try? Data(contentsOf: root.appendingPathComponent(path)) {
+        if let path = setting("CODE_SIGN_ENTITLEMENTS"), let file = file(at: path), let data = try? Data(contentsOf: file) {
             keys += ((try? PropertyListSerialization.propertyList(from: data, format: nil)) as? Object ?? [:]).keys
         }
         // Every signed app has these two.
@@ -163,8 +166,8 @@ struct XcodeProject {
     private mutating func read(phase: Object) {
         let files = (phase["files"] as? [String] ?? []).compactMap { objects[$0]?["fileRef"] as? String }
         switch phase["isa"] as? String {
-        case "PBXSourcesBuildPhase": sources += files.flatMap(expand)
-        case "PBXResourcesBuildPhase": resources += files.flatMap(expand)
+        case "PBXSourcesBuildPhase": sources += files.flatMap(expand).filter { isInside($0) }
+        case "PBXResourcesBuildPhase": resources += files.flatMap(expand).filter { isInside($0) }
         case "PBXFrameworksBuildPhase":
             for id in files {
                 let name = ((objects[id]?["path"] as? String ?? "") as NSString).lastPathComponent
@@ -194,6 +197,20 @@ struct XcodeProject {
         return url(of: id).map { [$0] } ?? []
     }
 
+    private mutating func isInside(_ url: URL) -> Bool {
+        if scope.contains(url) { return true }
+        warnings.append(Self.outside(url.lastPathComponent))
+        return false
+    }
+
+    static func outside(_ name: String) -> String { "\(name) was left out: it is outside the project's folder." }
+
+    /// A file that a setting names, or nil if it is outside the folder that is open.
+    func file(at path: String) -> URL? {
+        let file = path.hasPrefix(root.path + "/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)
+        return scope.contains(file) ? file.standardizedFileURL : nil
+    }
+
     func url(of id: String) -> URL? { Self.url(of: id, objects, parents, root) }
 
     private static func url(of id: String, _ objects: [String: Object], _ parents: [String: String], _ root: URL) -> URL? {
@@ -213,14 +230,18 @@ struct XcodeProject {
     }
 
     /// Reads an `.xcconfig` file and the files it includes. Lines for one device or SDK only are skipped.
-    private static func settingsFile(_ file: URL, depth: Int = 0) -> [String: String] {
+    private static func settingsFile(_ file: URL, inside scope: FileScope, _ warnings: inout [String], depth: Int = 0) -> [String: String] {
+        guard scope.contains(file) else {
+            warnings.append(outside(file.lastPathComponent))
+            return [:]
+        }
         guard depth < 8, let text = try? String(contentsOf: file, encoding: .utf8) else { return [:] }
         var result: [String: String] = [:]
         for line in text.split(whereSeparator: \.isNewline) {
             let line = (line.range(of: "//").map { line[..<$0.lowerBound] } ?? line).trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("#include") {
                 let name = line.split(separator: "\"").dropFirst().first.map(String.init) ?? ""
-                result.merge(settingsFile(file.deletingLastPathComponent().appendingPathComponent(name), depth: depth + 1)) { $1 }
+                result.merge(settingsFile(file.deletingLastPathComponent().appendingPathComponent(name), inside: scope, &warnings, depth: depth + 1)) { $1 }
             } else if let equals = line.firstIndex(of: "=") {
                 let key = line[..<equals].trimmingCharacters(in: .whitespaces)
                 if !key.isEmpty, !key.contains("[") { result[key] = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces) }

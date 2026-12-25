@@ -263,6 +263,61 @@ final class SpecTests: FolderTestCase {
         paths = await asked.paths
         XCTAssertEqual(paths.count, 6)
     }
+    /// Packages that need one another, each as its manifest's list of what it needs.
+    private func store(_ needs: [String: String], tags: [String]) throws -> PackageStore {
+        var zips: [String: Data] = [:]
+        for (name, list) in needs {
+            let source = root.appendingPathComponent("repo-" + name.replacingOccurrences(of: "/", with: "-")), zip = source.appendingPathExtension("zip")
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try Data("let package = Package(name: \"X\", dependencies: [\(list)], targets: [])".utf8).write(to: source.appendingPathComponent("Package.swift"))
+            try Zip.pack(folder: source, as: "repo", executables: [], to: zip)
+            zips[name] = try Data(contentsOf: zip)
+        }
+        let all = zips, list = Data(("[" + tags.map { "{\"name\": \"\($0)\", \"commit\": {\"sha\": \"\($0)\"}}" }.joined(separator: ",") + "]").utf8)
+        return PackageStore(project: folder, http: { request in
+            let parts = request.url!.path.split(separator: "/").map(String.init)
+            let body = parts[3] == "tags" ? list : all[parts[1] + "/" + parts[2]] ?? Data()
+            return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+    }
+    private func link(_ name: String, _ rule: String) -> String { ".package(url: \"https://github.com/\(name)\", \(rule))" }
+    private func versions() throws -> [String: String] {
+        let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(text("Package.resolved")).utf8)) as? [String: Any])
+        return Dictionary(uniqueKeysWithValues: (file["pins"] as! [[String: Any]]).map { ($0["identity"] as! String, ($0["state"] as! [String: String])["version"]!) })
+    }
+
+    func testPackagesThatShareAPackage() async throws {
+        try write("project.yml", "packages:\n  A: {url: https://github.com/x/a, from: 1.0.0}\n  B: {url: https://github.com/x/b, from: 1.0.0}\ntargets:\n  A: {type: application, platform: iOS, sources: main.swift}")
+        // The newest version that suits both is taken, not the newest for the first.
+        let tags = ["1.0.0", "1.2.0", "1.5.0"]
+        try await store(["x/a": link("x/log", "from: \"1.0.0\""), "x/b": link("x/log.git", "\"1.1.0\"..<\"1.4.0\""), "x/log": ""], tags: tags).download(for: folder)
+        XCTAssertEqual(try versions(), ["a": "1.5.0", "b": "1.5.0", "log": "1.2.0"])
+
+        // Nothing suits both, or the same name comes from two owners.
+        func message(_ needs: [String: String]) async -> String {
+            for name in [".xphone", "Package.resolved"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
+            do { try await store(needs, tags: tags).download(for: folder); return "" } catch { return error.localizedDescription }
+        }
+        var text = await message(["x/a": link("x/log", "exact: \"1.0.0\""), "x/b": link("x/log", "from: \"1.2.0\""), "x/log": ""])
+        XCTAssertTrue(text.contains("a needs 1.0.0, and b needs 1.2.0"), text)
+        text = await message(["x/a": link("x/log", "from: \"1.0.0\""), "x/b": link("y/log", "from: \"1.0.0\""), "x/log": "", "y/log": ""])
+        XCTAssertTrue(text.contains("x/log") && text.contains("y/log"), text)
+    }
+
+    func testPathsStayInTheOpenFolder() async throws {
+        try write("main.swift")
+        try "targets: {}".write(to: root.appendingPathComponent("out.yml"), atomically: true, encoding: .utf8)
+        try write("project.yml", "include: ../out.yml\npackages:\n  P: {path: ../P}\ntargets:\n  A: {type: application, platform: iOS, sources: [main.swift, ../], dependencies: [{package: P}]}")
+        let xcode = try XCTUnwrap(Project.xcodeProject(in: folder)).project
+        XCTAssertEqual(xcode.warnings.filter { $0.contains("outside the project's folder") }.count, 2)
+        XCTAssertThrowsError(try Project.read(folder)) { XCTAssertTrue($0.localizedDescription.contains("outside the project's folder")) }
+        // A package's name becomes a folder's name.
+        let store = PackageStore(project: folder)
+        for link in ["https://github.com/a/..", "https://github.com/a/.git"] {
+            XCTAssertThrowsError(try store.location(of: .init(location: .link(link, .branch("main")))))
+        }
+    }
+
     private actor Asked {
         var paths: [String] = []
         func add(_ path: String) { paths.append(path) }

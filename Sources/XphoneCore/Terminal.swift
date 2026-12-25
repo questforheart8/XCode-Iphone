@@ -178,6 +178,7 @@ public actor Terminal {
               git status, git diff [file], git restore <file>, git log
               git pull [--mine|--theirs], git push "message"
               git push --new-branch <name> "message"
+              Files that look like keys stay here unless you add --with-secrets
               git branch [name], git switch <name>, git merge <name>
     Claude    claude        opens Claude Code, which works on the GitHub copy
               sync          gets the newest code from GitHub, then builds it
@@ -355,7 +356,8 @@ public actor Terminal {
             let archive = try url(arguments[0])
             let target = try url(arguments.count > 1 ? arguments[1] : archive.deletingPathExtension().lastPathComponent, mustExist: false)
             guard !fm.fileExists(atPath: target.path) else { throw FileScope.ScopeError.exists(scope.relative(target)) }
-            _ = try Unzip.unpack(archive, to: target)
+            try Project.forgetNotes(in: try Unzip.unpack(archive, to: target))
+            try Project.forgetNotes(in: target)
             return "Unpacked into \(scope.relative(target))\n"
         case "build", "export":
             let ipa = try await needHost().build(project(), print: print)
@@ -414,6 +416,7 @@ public actor Terminal {
             (changes.added.map { "new      " + $0 } + changes.changed.map { "changed  " + $0 } + changes.deleted.map { "deleted  " + $0 })
                 .map { $0 + "\n" }.joined()
         }
+        func notes(_ changes: GitHubSync.Changes) -> String { changes.notes.map { $0 + "\n" }.joined() }
         let action = arguments.first ?? "", value = arguments.dropFirst().first { !$0.hasPrefix("-") }
         if action == "clone" {
             guard let value else { throw Failure(text: "Usage: git clone owner/name") }
@@ -423,9 +426,9 @@ public actor Terminal {
             do {
                 let sync = try await needHost().gitHub(for: target)
                 try await sync.connect(to: value)
-                let count = try await sync.pull().added.count
+                let new = try await sync.pull()
                 folder = name
-                return "Copied \(count) files into \(name)\n"
+                return "Copied \(new.added.count) files into \(name)\n" + notes(new)
             } catch {
                 try? fm.removeItem(at: target)
                 throw error
@@ -442,7 +445,7 @@ public actor Terminal {
             return "\(sync.repository ?? ""), branch \(sync.branch ?? "")\n" + (changes.isEmpty ? "No changes.\n" : list(changes))
         case "pull":
             let changes = try await sync.pull(arguments.contains("--mine") ? .mine : arguments.contains("--theirs") ? .theirs : .ask)
-            return changes.isEmpty ? "Already up to date.\n" : list(changes)
+            return changes.isEmpty ? "Already up to date.\n" : list(changes) + notes(changes)
         case "diff":
             let changes = try sync.status(), all = changes.added + changes.changed + changes.deleted
             let start = try value.map(projectPath)
@@ -463,14 +466,19 @@ public actor Terminal {
             try await sync.restore(path)
             return "\(path) is as it was at the last pull or push.\n"
         case "push", "commit":
-            var words = arguments.dropFirst().filter { $0 != "-m" }
+            var words = arguments.dropFirst().filter { !["-m", "--with-secrets"].contains($0) }
+            let secrets = arguments.contains("--with-secrets") ? [] : try sync.status().secrets, left = Set(secrets)
+            let warning = secrets.isEmpty ? "" : "Not sent, because they look like keys or passwords: \(secrets.joined(separator: ", ")). Add them to .gitignore, or use --with-secrets.\n"
             if words.first == "--new-branch", words.count > 2 {
                 let name = words[1]
                 words.removeFirst(2)
-                return list(try await sync.push(message: words.joined(separator: " "), toNewBranch: name)) + "Pushed to the new branch \(name).\n"
+                return list(try await sync.push(message: words.joined(separator: " "), toNewBranch: name, leavingOut: left)) + "Pushed to the new branch \(name).\n" + warning
             }
             guard !words.isEmpty else { throw Failure(text: "Usage: git push \"what changed\"") }
-            return list(try await sync.push(message: words.joined(separator: " "))) + "Pushed.\n"
+            guard !secrets.isEmpty else { return list(try await sync.push(message: words.joined(separator: " "))) + "Pushed.\n" }
+            do { return list(try await sync.push(message: words.joined(separator: " "), leavingOut: left)) + "Pushed.\n" + warning } catch GitHubSync.SyncError.nothingToPush {
+                throw Failure(text: "Nothing else to push. " + warning.trimmingCharacters(in: .newlines))
+            }
         case "branch":
             if let value {
                 try await sync.createBranch(value)
@@ -484,7 +492,7 @@ public actor Terminal {
         case "merge":
             guard let value else { throw Failure(text: "Usage: git merge branch") }
             let changes = try await sync.merge(value)
-            return changes.isEmpty ? "Nothing to merge.\n" : list(changes)
+            return changes.isEmpty ? "Nothing to merge.\n" : list(changes) + notes(changes)
         default: throw Failure(text: "git knows: clone, connect, status, diff, restore, log, pull, push, branch, switch, merge.")
         }
     }

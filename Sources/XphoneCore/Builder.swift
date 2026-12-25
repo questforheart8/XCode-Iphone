@@ -210,16 +210,17 @@ public struct Builder {
     }
 
     private func copyResources(_ project: Project, to app: URL) throws {
-        let fm = FileManager.default
+        let fm = FileManager.default, scope = FileScope(app)
         func place(_ path: String) throws -> URL {
-            let target = app.appendingPathComponent(path)
+            // Some of these names come from files in the project, so they are never trusted.
+            let target = try scope.resolve(path)
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             return target
         }
         for resource in project.resources {
             let target = try place(resource.path)
             // The app's own files win over a library's.
-            if !fm.fileExists(atPath: target.path) { try fm.copyItem(at: resource.source, to: target) }
+            if !fm.fileExists(atPath: target.path) { try copy(resource.source, to: target, inside: project.scope) }
         }
         for drawing in project.drawings {
             guard let draw else { continue }
@@ -241,6 +242,20 @@ public struct Builder {
         }
         for (name, size) in InfoPlist.iconFiles {
             try (resizeIcon?(icon, size) ?? Data(contentsOf: icon)).write(to: place(name))
+        }
+    }
+
+    /// Copies a file or folder. Links are followed, but only to places inside the project.
+    private func copy(_ source: URL, to target: URL, inside scope: FileScope?) throws {
+        let fm = FileManager.default, source = source.resolvingSymlinksInPath()
+        guard scope?.contains(source) != false else { return }
+        guard try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { return try fm.copyItem(at: source, to: target) }
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        for name in try fm.contentsOfDirectory(atPath: source.path) {
+            let child = source.appendingPathComponent(name)
+            // A folder reached through a link could contain itself.
+            if (try? fm.destinationOfSymbolicLink(atPath: child.path)) != nil, FileScope(source).isFolder(child) { continue }
+            try copy(child, to: target.appendingPathComponent(name), inside: scope)
         }
     }
 

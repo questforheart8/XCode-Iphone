@@ -111,20 +111,43 @@ public enum CodeTools {
         }
     }
 
-    /// Changes a name everywhere in the project's code, but not in comments and texts.
+    /// A renaming that was done, which can be taken back.
+    public struct Renaming: Sendable {
+        public fileprivate(set) var uses = Uses()
+        fileprivate var files: [(url: URL, before: String, after: String)] = []
+        fileprivate let scope: FileScope
+
+        /// Puts all files back, unless one was edited since.
+        public func undo() throws {
+            if let edited = files.first(where: { (try? scope.text(of: $0.url)) != $0.after }) { throw ChangedError(path: scope.relative(edited.url)) }
+            for file in files { try scope.write(file.before, to: file.url) }
+        }
+    }
+    public struct ChangedError: Error, LocalizedError {
+        let path: String
+        public var errorDescription: String? { "\(path) was edited after the renaming, so it can't be undone in one step." }
+    }
+
+    /// Changes a name everywhere in the project's code, but not in comments and texts. If a file can't be written, none change.
     @discardableResult
-    public static func rename(_ old: String, to new: String, in folder: URL) throws -> Uses {
+    public static func rename(_ old: String, to new: String, in folder: URL) throws -> Renaming {
         guard isName(old), isName(new) else { throw NameError() }
         let scope = FileScope(folder)
-        var total = Uses()
-        for (url, text) in files(scope) {
-            let (changed, count) = renaming(old, to: new, in: text, fileExtension: url.pathExtension)
-            guard count > 0 else { continue }
-            try scope.write(changed, to: url)
-            total.places += count
-            total.files += 1
+        var done = Renaming(scope: scope)
+        do {
+            for (url, text) in files(scope) {
+                let (changed, count) = renaming(old, to: new, in: text, fileExtension: url.pathExtension)
+                guard count > 0 else { continue }
+                try scope.write(changed, to: url)
+                done.files.append((url, text, changed))
+                done.uses.places += count
+                done.uses.files += 1
+            }
+        } catch {
+            for file in done.files { try? scope.write(file.before, to: file.url) }
+            throw error
         }
-        return total
+        return done
     }
 
     public struct NameError: Error, LocalizedError {

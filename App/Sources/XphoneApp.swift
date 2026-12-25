@@ -79,6 +79,7 @@ struct ProjectsView: View {
         List {
             if search.isEmpty {
                 if app.sdk != .ready { Section { SDKCard { app.showsSettings = true } } }
+                if let name = app.importing { Section { HStack(spacing: 14) { ProgressView(); Text("Bringing in \(name)") }.accessibilityElement(children: .combine) } }
                 if let latest = app.latestProject { Section { LatestCard(workspace: app.workspace(for: latest)).bareRow() } }
             }
             if app.projects.isEmpty {
@@ -118,6 +119,7 @@ struct ProjectsView: View {
             }
         }
         .moves(with: app.projects)
+        .moves(with: app.importing)
         .navigationTitle("Projects")
         .task { await app.lookForNews() }
         .refreshable { await app.reload(); await app.lookForNews() }

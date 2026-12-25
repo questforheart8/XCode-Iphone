@@ -75,7 +75,9 @@ public struct CatalogEditor: Sendable {
         }
         let usable = entries.filter { Self.fits($0, isDark: isDark) }
         let best = (usable.isEmpty && item.kind == .icon && !isDark ? entries : usable).max { size($0) < size($1) }
-        guard let file = (best?["filename"] as? String).map(item.folder.appendingPathComponent), FileManager.default.fileExists(atPath: file.path) else { return nil }
+        guard let name = best?["filename"] as? String, !name.contains("/") else { return nil }
+        let file = item.folder.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
         return file
     }
 

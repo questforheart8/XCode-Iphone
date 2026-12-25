@@ -37,6 +37,38 @@ final class ProjectEditorTests: FolderTestCase {
         try write("Code/App.swift", "@main struct A {}")
     }
 
+    func testStaysInTheOpenFolder() throws {
+        let file = "Cat.xcodeproj/project.pbxproj"
+        func out(_ path: String, _ text: String) throws { try text.write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8) }
+        try out("Other.swift", "@main struct B {}")
+        try out("Other.plist", "<plist><dict><key>CFBundleVersion</key><string>7</string></dict></plist>")
+        try write("Code/More.swift")
+        let changed = old.replacingOccurrences(of: "\t\tAA04 =", with: """
+        \t\tBB01 = {isa = PBXBuildFile; fileRef = BB02; };
+        \t\tBB02 = {isa = PBXFileReference; path = ../Other.swift; sourceTree = SOURCE_ROOT; };
+        \t\tBB03 = {isa = PBXBuildFile; fileRef = BB04; };
+        \t\tBB04 = {isa = PBXFileReference; path = Code/../Code/More.swift; sourceTree = SOURCE_ROOT; };
+        \t\tAA04 =
+        """).replacingOccurrences(of: "/* App.swift in Sources */,", with: "/* App.swift in Sources */, BB01, BB03,")
+            .replacingOccurrences(of: "SDKROOT = iphoneos;", with: "SDKROOT = iphoneos; INFOPLIST_FILE = ../Other.plist; SWIFT_OBJC_BRIDGING_HEADER = \"$(SRCROOT)/../x.h\"; CODE_SIGN_ENTITLEMENTS = ../e.plist;")
+        try write(file, changed)
+        let project = try Project.read(folder)
+        XCTAssertEqual(project.swiftFiles.map(\.lastPathComponent), ["App.swift", "More.swift"])
+        XCTAssertNil(project.infoPlist)
+        XCTAssertNil(project.bridgingHeader)
+        XCTAssertEqual(project.warnings.filter { $0.contains("outside the project's folder") }.count, 3)
+        // Settings aren't written there either.
+        var editor = try XCTUnwrap(ProjectEditor(folder))
+        try editor.set(["CURRENT_PROJECT_VERSION": "9"])
+        XCTAssertTrue(try String(contentsOf: root.appendingPathComponent("Other.plist"), encoding: .utf8).contains(">7<"))
+        // A project one level down may use its neighbours.
+        try FileManager.default.moveItem(at: folder, to: root.appendingPathComponent("Inner"))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: root.appendingPathComponent("Inner"), to: folder.appendingPathComponent("Inner"))
+        try FileManager.default.moveItem(at: root.appendingPathComponent("Other.swift"), to: folder.appendingPathComponent("Other.swift"))
+        XCTAssertTrue(try Project.read(folder).swiftFiles.contains { $0.lastPathComponent == "Other.swift" })
+    }
+
     func testDebugAndCapabilities() throws {
         try write("Cat.xcodeproj/project.pbxproj", old
             .replacingOccurrences(of: "MARKETING_VERSION = 1.0;", with: "MARKETING_VERSION = 1.0; SWIFT_ACTIVE_COMPILATION_CONDITIONS = \"DEBUG LOCAL\";")

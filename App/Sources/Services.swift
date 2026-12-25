@@ -19,12 +19,21 @@ enum Keychain {
     }
 
     static func save(_ token: String?) throws {
-        SecItemDelete(query as CFDictionary)
-        guard let token, !token.isEmpty else { return }
-        let item = query.merging([kSecValueData as String: Data(token.utf8),
-                                  kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]) { $1 }
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        guard let token, !token.isEmpty else {
+            // A token that is still there must not look removed.
+            let status = SecItemDelete(query as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw problem(status) }
+            return
+        }
+        let values: [String: Any] = [kSecValueData as String: Data(token.utf8), kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound { status = SecItemAdd(query.merging(values) { $1 } as CFDictionary, nil) }
+        guard status == errSecSuccess else { throw problem(status) }
+    }
+
+    private static func problem(_ status: OSStatus) -> Error {
+        let text = SecCopyErrorMessageString(status, nil) as String? ?? "error \(status)"
+        return NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [NSLocalizedDescriptionKey: "The keychain didn't do that: \(text)"])
     }
 }
 
@@ -35,6 +44,12 @@ enum Live {
         let (data, response) = try await session.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, response)
+    }
+
+    /// Lets VoiceOver say something that a person would otherwise only see. `isWaiting` lets it finish its sentence first.
+    static func say(_ text: String, isWaiting: Bool = false) {
+        let words = NSAttributedString(string: text, attributes: [.accessibilitySpeechQueueAnnouncement: isWaiting])
+        UIAccessibility.post(notification: .announcement, argument: words)
     }
 
     @MainActor static var versions: Report.Versions {

@@ -112,6 +112,7 @@ struct FolderView: View {
     @State private var name = ""
     @State private var isImporting = false
     @State private var doomed: URL?
+    @State private var isBringing = false
 
     private enum Naming: Equatable {
         case file, view, folder, rename(URL)
@@ -128,6 +129,7 @@ struct FolderView: View {
 
     var body: some View {
         List {
+            if isBringing { HStack(spacing: 14) { ProgressView(); Text("Importing") }.accessibilityElement(children: .combine) }
             if search.isEmpty {
                 let folders = items.filter(\.isFolder), files = items.filter { !$0.isFolder }
                 if !folders.isEmpty { Section("Folders") { ForEach(folders) { row($0) } }.headerProminence(.increased) }
@@ -287,15 +289,20 @@ struct FolderView: View {
     }
 
     private func bringIn(_ files: [URL]) {
-        app.attempt {
-            defer { reload() }
-            for file in files {
-                let isScoped = file.startAccessingSecurityScopedResource()
-                defer { if isScoped { file.stopAccessingSecurityScopedResource() } }
-                let target = folder.appendingPathComponent(file.lastPathComponent)
-                try FileManager.default.copyItem(at: file, to: target)
-                for new in scope.isFolder(target) ? try scope.files(in: target) : [target] { try update { try $0.add(new) } }
-            }
+        let folder = folder, scope = scope
+        isBringing = true
+        Task {
+            defer { isBringing = false; reload() }
+            do {
+                for file in files {
+                    let target = folder.appendingPathComponent(file.lastPathComponent)
+                    let new = try await Task.detached(priority: .userInitiated) {
+                        try Live.reading(file) { try FileManager.default.copyItem(at: $0, to: target) }
+                        return scope.isFolder(target) ? try scope.files(in: target) : [target]
+                    }.value
+                    try update { editor in for file in new { try editor.add(file) } }
+                }
+            } catch { app.show(error) }
         }
     }
 }
@@ -473,7 +480,9 @@ struct BuildView: View {
                 }
             }
         }
-        Section { WideButton("Stop", "stop.fill", action: workspace.stopBuild).bareRow() }
+        Section { WideButton(workspace.isStopping ? "Stopping" : "Stop", "stop.fill", action: workspace.stopBuild).disabled(workspace.isStopping).bareRow() } footer: {
+            if workspace.isStopping { Text("The compiler can't be broken off, so the build ends after the step that is running.") }
+        }
     }
 
     // MARK: After a build
@@ -622,6 +631,7 @@ struct ProjectSettingsView: View {
     @State private var apps: [Project.App] = []
     @State private var chosen: Project.App?
     @State private var place = Project.SettingsPlace.none
+    @State private var hasPackages = false
 
     var body: some View {
         Form {
@@ -655,7 +665,7 @@ struct ProjectSettingsView: View {
                 if place == .spec { Text("These settings are saved in project.yml. Everything else in that file stays as it is.") }
                 if place == .none { Text("This folder has no Xcode project, so its settings come from the folder's name.") }
             }
-            if PackageStore.hasPackages(workspace.folder) {
+            if hasPackages {
                 Section {
                     Button("Update Packages", action: updatePackages).disabled(workspace.isBuilding)
                     if let packageNote { Text(packageNote).font(.footnote).foregroundStyle(.secondary) }
@@ -726,14 +736,20 @@ struct ProjectSettingsView: View {
     }
 
     private func load() {
-        place = Project.settingsPlace(of: workspace.folder)
-        apps = (try? Project.apps(in: workspace.folder)) ?? []
-        chosen = (try? Project.chosenApp(in: workspace.folder)) ?? nil
-        do {
-            let new = try Project.read(workspace.folder)
-            (project, problem, values) = (new, nil, AppSettings(new))
-        } catch {
-            (project, problem, values) = (nil, error.localizedDescription, nil)
+        Task { await readProject() }
+    }
+
+    /// A large project takes a moment to read, so this happens away from the screen's thread.
+    private func readProject() async {
+        let folder = workspace.folder
+        let found = await Task.detached(priority: .userInitiated) {
+            (place: Project.settingsPlace(of: folder), apps: (try? Project.apps(in: folder)) ?? [], chosen: (try? Project.chosenApp(in: folder)) ?? nil,
+             hasPackages: PackageStore.hasPackages(folder), project: Result { try Project.read(folder) })
+        }.value
+        (place, apps, chosen, hasPackages) = (found.place, found.apps, found.chosen, found.hasPackages)
+        switch found.project {
+        case .success(let new): (project, problem, values) = (new, nil, AppSettings(new))
+        case .failure(let error): (project, problem, values) = (nil, error.localizedDescription, nil)
         }
     }
 
@@ -742,7 +758,9 @@ struct ProjectSettingsView: View {
         NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
         app.attempt { try values?.save(in: workspace.folder) }
         NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
-        load()
-        if let wrong = project?.settingsProblem { problem = wrong }
+        Task {
+            await readProject()
+            if let wrong = project?.settingsProblem { problem = wrong }
+        }
     }
 }

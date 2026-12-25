@@ -192,6 +192,27 @@ final class BuildTests: FolderTestCase {
         XCTAssertEqual(table as? [String: String], ["Hi": "Hallo"])
     }
 
+    func testNamesFromFilesStayInTheApp() throws {
+        try write("main.swift")
+        try write("L.xcstrings", #"{"strings":{"Hi":{"localizations":{"../../de":{"stringUnit":{"value":"a"}},"fr":{"stringUnit":{"value":"b"}}}}}}"#)
+        try write("A.xcassets/Cat.imageset/Contents.json", #"{"images":[{"filename":"cat.png","scale":"/../../2x"},{"filename":"../../main.swift","scale":"1x"}]}"#)
+        try write("A.xcassets/Cat.imageset/cat.png", "x")
+        try write("movie.mp4", "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n")
+        try "secret".write(to: root.appendingPathComponent("other.txt"), atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link.txt"), withDestinationURL: root.appendingPathComponent("other.txt"))
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("near.txt"), withDestinationURL: folder.appendingPathComponent("main.swift"))
+        let project = try Project.read(folder)
+        XCTAssertEqual(Array(project.generated.keys), ["fr.lproj/L.strings"])
+        XCTAssertEqual(project.resources.map(\.path), ["near.txt"])
+        XCTAssertTrue(project.warnings.contains { $0.contains("Git LFS") })
+        XCTAssertTrue(project.warnings.contains(XcodeProject.outside("link.txt")))
+        _ = try build(project)
+        // Whatever a name says, nothing is written outside the app.
+        var bad = project
+        bad.generated["../../../x"] = Data()
+        XCTAssertThrowsError(try build(bad))
+    }
+
     func testPluralForms() throws {
         let catalog = #"""
         {"sourceLanguage":"en","strings":{

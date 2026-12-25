@@ -10,17 +10,18 @@ struct XcodeGenSpec {
     private(set) var objects: [String: Object] = [:]
     let projectID = "project"
 
-    private let root: URL, spec: Yaml
+    private let root: URL, scope: FileScope, spec: Yaml
     private var counter = 0
     private var configuration: String
     private let isDebug: Bool
 
-    init(_ file: URL, debug: Bool = false) throws {
+    init(_ file: URL, inside scope: FileScope, debug: Bool = false) throws {
+        self.scope = scope
         isDebug = debug
         configuration = debug ? "Debug" : "Release"
         root = file.deletingLastPathComponent().standardizedFileURL
         var notes: [String] = []
-        do { spec = try Self.load(file, &notes, depth: 0) } catch {
+        do { spec = try Self.load(file, inside: scope, &notes, depth: 0) } catch {
             throw XcodeProject.ReadError.badSpec(file.lastPathComponent, error.localizedDescription)
         }
         let kinds = spec["configs"]?.map ?? [:]
@@ -59,14 +60,16 @@ struct XcodeGenSpec {
     }
 
     /// The file and the ones it includes. What the file itself says wins.
-    private static func load(_ file: URL, _ notes: inout [String], depth: Int) throws -> Yaml {
+    private static func load(_ file: URL, inside scope: FileScope, _ notes: inout [String], depth: Int) throws -> Yaml {
         let own = try Yaml.parse(String(contentsOf: file, encoding: .utf8))
         guard depth < 8, let include = own["include"] else { return own }
         var result = Yaml.map([:])
         for part in include.items.isEmpty ? [include] : include.items {
             guard let path = part.text ?? part["path"]?.text else { continue }
             if path.contains("/") { notes.append("\(path) is in another folder, so the paths in it may be read wrongly.") }
-            result = result.merging(try load(file.deletingLastPathComponent().appendingPathComponent(path), &notes, depth: depth + 1))
+            let other = file.deletingLastPathComponent().appendingPathComponent(path)
+            guard scope.contains(other) else { notes.append(XcodeProject.outside(path)); continue }
+            result = result.merging(try load(other, inside: scope, &notes, depth: depth + 1))
         }
         return result.merging(own)
     }
@@ -165,6 +168,7 @@ struct XcodeGenSpec {
             guard let path = source.text ?? source["path"]?.text, !path.isEmpty, source["buildPhase"]?.text != "none" else { continue }
             if source["buildPhase"]?["copyFiles"] != nil { warnings.append("The copy step for \(path) was skipped."); continue }
             let url = root.appendingPathComponent(path).standardizedFileURL
+            guard scope.contains(url) else { warnings.append(XcodeProject.outside(path)); continue }
             guard FileManager.default.fileExists(atPath: url.path) else {
                 if source["optional"]?.flag != true { warnings.append("\(path) is in project.yml but it is missing.") }
                 continue

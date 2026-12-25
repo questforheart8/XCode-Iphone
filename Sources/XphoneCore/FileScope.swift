@@ -1,7 +1,7 @@
 import Foundation
 
 /// File access that can't leave one folder. The terminal and the assistant both work through this.
-public struct FileScope: Sendable {
+public struct FileScope: Equatable, Sendable {
     public enum ScopeError: Error, LocalizedError, Equatable {
         case outside(String), missing(String), notText(String), exists(String), isFolder(String)
         case editNotFound(String), editNotUnique(String, Int)
@@ -45,6 +45,12 @@ public struct FileScope: Sendable {
         let real = existing.resolvingSymlinksInPath().path
         guard real == root.path || real.hasPrefix(root.path + "/") else { throw ScopeError.outside(path) }
         return url
+    }
+
+    /// Whether a file or folder is inside this one, also after following links.
+    public func contains(_ url: URL) -> Bool {
+        let path = relative(url)
+        return !path.hasPrefix("/") && (try? resolve(path)) != nil
     }
 
     /// The path as the person sees it, without the folder in front.

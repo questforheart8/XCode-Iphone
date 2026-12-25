@@ -215,6 +215,110 @@ final class SyncTests: FolderTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("neighbour.txt").path))
     }
 
+    /// Code from GitHub takes a while to arrive. Work done in the meantime must stay.
+    func testEditsDuringAPull() async throws {
+        try await start()
+        hub.commit("main", ["App.swift": "theirs", "a/b.txt": "b2", "new.txt": "n"])
+        hub.onRequest = { [self] in if $0.url!.path.contains("/git/blobs/") { try? write("App.swift", "typed meanwhile") } }
+        await assertThrows(GitHubSync.SyncError.editedMeanwhile("App.swift")) { try await self.sync.pull() }
+        XCTAssertEqual([text("App.swift"), text("a/b.txt"), text("new.txt")], ["typed meanwhile", "b", nil])
+        hub.onRequest = { [self] in if $0.url!.path.contains("/git/blobs/") { try? write("new.txt", "mine") } }
+        try write("App.swift", "one")
+        await assertThrows(GitHubSync.SyncError.inTheWay("new.txt")) { try await self.sync.pull() }
+        XCTAssertEqual([text("App.swift"), text("a/b.txt"), text("new.txt")], ["one", "b", "mine"])
+        hub.onRequest = nil
+        await assertThrows(GitHubSync.SyncError.conflicts(["new.txt"])) { try await self.sync.pull() }
+        try await sync.pull(.theirs)
+        XCTAssertTrue(try sync.status().isEmpty)
+    }
+
+    /// A file that can't be written may not leave the project half changed.
+    func testAllOrNothing() async throws {
+        try await start()
+        try write("block/.gitignore", "*")
+        hub.commit("claude/x", ["App.swift": "x", "block": "a file where a folder is", "z.txt": "z"])
+        await assertThrows(GitHubSync.SyncError.inTheWay("block")) { try await self.sync.switchBranch(to: "claude/x") }
+        XCTAssertEqual([text("App.swift"), text("a/b.txt"), text("z.txt"), text("block/.gitignore")], ["one", "b", nil, "*"])
+        XCTAssertEqual(sync.branch, "main")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(".xphone/step").path))
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("block"))
+        try await sync.switchBranch(to: "claude/x")
+        XCTAssertEqual([text("block"), sync.branch], ["a file where a folder is", "claude/x"])
+        XCTAssertTrue(try sync.status().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("a").path), "empty folders go too")
+    }
+
+    func testFilesAndFoldersSwap() async throws {
+        try await start()
+        hub.commit("main", ["App.swift": nil, "App.swift/part.swift": "p", "a/b.txt": nil, "a": "now a file"])
+        try await sync.pull()
+        XCTAssertEqual([text("App.swift/part.swift"), text("a")], ["p", "now a file"])
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("a"))
+        try write("a/c.txt", "c")
+        try await sync.push(message: "Back")
+        XCTAssertEqual(hub.file("main", "a/c.txt"), "c")
+        XCTAssertNil(hub.file("main", "a"))
+    }
+
+    /// iOS can end the app at any moment.
+    func testStoppedHalfway() async throws {
+        try await start()
+        let before = try Data(contentsOf: folder.appendingPathComponent(".xphone/github.json"))
+        hub.commit("main", ["App.swift": "x", "a/b.txt": nil, "c.txt": "c"])
+        let other = root.appendingPathComponent("other")
+        try FileManager.default.copyItem(at: folder, to: other)
+        try await sync.pull()
+        let after = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent(".xphone/github.json")))
+        // The copy looks as if the app ended after one old file was set aside and one new file was written.
+        let step = other.appendingPathComponent(".xphone/step")
+        try FileManager.default.createDirectory(at: step.appendingPathComponent("old"), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["new": after, "incoming": ["App.swift", "c.txt"], "replaced": ["App.swift", "a/b.txt"]]).write(to: step.appendingPathComponent("plan.json"))
+        try FileManager.default.moveItem(at: other.appendingPathComponent("App.swift"), to: step.appendingPathComponent("old/App.swift"))
+        try Data("x".utf8).write(to: other.appendingPathComponent("App.swift"))
+        let copy = GitHubSync(folder: other, token: "t", http: hub.http)
+        XCTAssertTrue(try copy.status().isEmpty)
+        XCTAssertEqual(try Data(contentsOf: other.appendingPathComponent(".xphone/github.json")), before)
+        XCTAssertEqual(try String(contentsOf: other.appendingPathComponent("App.swift"), encoding: .utf8), "one")
+    }
+
+    func testManyFiles() async throws {
+        var files = Dictionary(uniqueKeysWithValues: (0..<200).map { ("Sources/\($0).swift", "let a\($0) = 1\n" as String?) })
+        files["left-out.txt"] = "l"
+        files["same.txt"] = "l"
+        hub.commit("main", files)
+        hub.notInZip = ["left-out.txt", "same.txt", "Sources/7.swift"]
+        try await sync.connect(to: "me/app")
+        hub.requests = []
+        try await sync.pull()
+        XCTAssertEqual(hub.requests.count, 5, "\(hub.requests)")
+        XCTAssertEqual([text("Sources/7.swift"), text("Sources/8.swift"), text("left-out.txt"), text("same.txt")], ["let a7 = 1\n", "let a8 = 1\n", "l", "l"])
+        XCTAssertTrue(try sync.status().isEmpty)
+        for index in 0..<200 { try write("More/\(index).swift", (index == 3 ? "\u{feff}" : "") + "// \(index)\r\n") }
+        try write("picture", Data([0, 255]))
+        hub.requests = []
+        try await sync.push(message: "Many")
+        XCTAssertLessThan(hub.requests.count, 9, "\(hub.requests)")
+        XCTAssertEqual(hub.file("main", "More/3.swift"), "\u{feff}// 3\r\n")
+        XCTAssertTrue(try sync.status().isEmpty)
+    }
+
+    func testFilesThatNeedCare() async throws {
+        hub.commit("main", ["big.bin": "version https://git-lfs.github.com/spec/v1\noid sha256:1\nsize 5\n", "a.txt": "a"])
+        try await sync.connect(to: "me/app")
+        let notes = try await sync.pull().notes
+        XCTAssertTrue(notes.count == 1 && notes[0].contains("big.bin"), "\(notes)")
+        for path in ["a.txt", ".env", "keys/dist.p12", "Secrets.swift", "Keyboard.swift", ".env.example"] { try write(path, "x") }
+        let secrets = try sync.status().secrets
+        XCTAssertEqual(secrets, [".env", "Secrets.swift", "keys/dist.p12"])
+        try await sync.push(message: "Safe", leavingOut: Set(secrets))
+        XCTAssertNil(hub.file("main", ".env"))
+        XCTAssertEqual(hub.file("main", "Keyboard.swift"), "x")
+        XCTAssertEqual(try sync.status().added, secrets)
+        // A project's own note about GitHub is checked too.
+        try write(".xphone/github.json", #"{"owner":"me/app/../..","repo":"x","branch":"main","commit":"","files":{}}"#)
+        XCTAssertThrowsError(try sync.status())
+    }
+
     func testCrashReport() throws {
         let header = #"{"app_name":"Cat","bug_type":"309"}"#
         let body = """
@@ -236,6 +340,36 @@ final class SyncTests: FolderTestCase {
 }
 
 final class EditorTests: FolderTestCase {
+    func testOpenText() {
+        var open = OpenText()
+        XCTAssertTrue(open.found("a"))
+        open.text = "mine"
+        XCTAssertFalse(open.found("a"))
+        XCTAssertTrue(open.shouldWrite(over: "a"))
+        XCTAssertFalse(open.shouldWrite(over: "theirs"), "another app or GitHub changed the file")
+        XCTAssertEqual([open.text, open.other], ["mine", "theirs"])
+        var other = open
+        other.takeFile()
+        XCTAssertEqual([other.text, other.saved, other.other], ["theirs", "theirs", nil])
+        open.keepMine()
+        XCTAssertTrue(open.shouldWrite(over: "theirs"))
+        open.didWrite()
+        XCTAssertTrue(open.found("new"))
+        XCTAssertEqual(open.text, "new")
+        open.text = "same"
+        XCTAssertFalse(open.shouldWrite(over: "same"))
+        XCTAssertNil(open.other)
+    }
+
+    func testMarksFollowTheirLines() {
+        let old = "a\nb\nc\nd"
+        XCTAssertEqual(LineMarks.moved([1, 2, 4], from: old, to: "a\nx\ny\nb\nc\nd"), [1: 1, 2: 4, 4: 6])
+        XCTAssertEqual(LineMarks.moved([1, 2, 4], from: old, to: "a\nd"), [1: 1, 4: 2])
+        XCTAssertEqual(LineMarks.moved([2], from: old, to: "a\nb changed\nc\nd"), [2: 2])
+        XCTAssertEqual(LineMarks.moved([9], from: old, to: old), [9: 9])
+        XCTAssertEqual(LineMarks.moved([1], from: "", to: "x\n"), [1: 1])
+    }
+
     func testHighlighter() {
         let text = "// let\nlet a = \"x\\\"y\" + 0x1F /* b */ @State var c: Text"
         let parts = Highlighter.parts(of: text, fileExtension: "swift").map { ((text as NSString).substring(with: $0.range), $0.kind) }

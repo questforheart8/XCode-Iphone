@@ -2,7 +2,7 @@ import Foundation
 
 /// Changes an Xcode project file in place, touching only the lines it must, so that GitHub shows small changes.
 public struct ProjectEditor {
-    private let file: URL
+    private let file: URL, folder: URL
     private var text: String
     private var project: XcodeProject
 
@@ -10,6 +10,7 @@ public struct ProjectEditor {
     public init?(_ folder: URL) throws {
         guard let found = try Project.xcodeProject(in: folder), found.file.pathExtension == "xcodeproj" else { return nil }
         (file, project) = found
+        self.folder = folder
         text = try String(contentsOf: file.appendingPathComponent("project.pbxproj"), encoding: .utf8)
     }
 
@@ -20,7 +21,7 @@ public struct ProjectEditor {
         // Never leave a project file that can't be read again.
         _ = try OldPlist.parse(Data(text.utf8))
         try Data(text.utf8).write(to: file.appendingPathComponent("project.pbxproj"), options: .atomic)
-        project = try XcodeProject(file, app: project.targetName)
+        project = try XcodeProject(file, in: folder, app: project.targetName)
     }
 
     // MARK: Settings
@@ -48,8 +49,7 @@ public struct ProjectEditor {
 
     /// Makes the app's own Info.plist take values from the settings, because a fixed value there would win over them.
     private func useSettings(of keys: [String: String]) throws {
-        guard let path = project.setting("INFOPLIST_FILE") else { return }
-        let url = file.deletingLastPathComponent().appendingPathComponent(path)
+        guard let path = project.setting("INFOPLIST_FILE"), let url = project.file(at: path) else { return }
         guard var info = try? String(contentsOf: url, encoding: .utf8) else { return }
         let old = info
         for (key, setting) in keys {

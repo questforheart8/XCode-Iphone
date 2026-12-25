@@ -42,12 +42,17 @@ final class TerminalModel: ObservableObject {
             // Output keeps its order by going through one stream.
             let (stream, output) = AsyncStream.makeStream(of: String.self)
             let work = Task { await terminal.run(command) { output.yield($0) }; output.finish() }
+            var heard = ""
             await withTaskCancellationHandler {
-                for await text in stream { add(text) }
+                for await text in stream {
+                    add(text)
+                    heard = String((heard + text + "\n").suffix(400))
+                }
             } onCancel: { work.cancel() }
             await work.value
             prompt = await terminal.prompt
             isRunning = false
+            Live.say(heard.isEmpty ? "Done" : heard, isWaiting: true)
             NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
         }
     }
