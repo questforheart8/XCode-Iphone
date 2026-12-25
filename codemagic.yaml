@@ -7,8 +7,6 @@ workflows:
     environment:
       xcode: 27.2
     scripts:
-      - name: Install XcodeGen
-        script: xcodebuild -version && brew install xcodegen
       - name: Build Xphone
         script: scripts/build-app.sh
     artifacts:

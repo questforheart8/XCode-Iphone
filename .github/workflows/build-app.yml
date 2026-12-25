@@ -26,17 +26,12 @@ jobs:
         with: { name: swift-folder, path: swift.tar.gz, if-no-files-found: error }
   # Xcode 26.5 has all of Liquid Glass. Only a few things for iOS 27 need Xcode 27 (SDK27 in the code).
   app:
-    needs: swift-folder
     runs-on: ${{ inputs.mac }}
     timeout-minutes: 45
     env: { DEVELOPER_DIR: "/Applications/Xcode_${{ inputs.mac == 'xcode-27' && '27.2' || '26.5' }}.app" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with: { name: swift-folder }
-      - run: mkdir -p .toolchain && tar -xzf swift.tar.gz -C .toolchain
       - run: ls -d /Applications/Xcode*; uname -m; xcodebuild -version
-      - run: brew install xcodegen
       - run: scripts/build-app.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: Xphone-unsigned, path: .build/ipa/Xphone.ipa, if-no-files-found: error }
