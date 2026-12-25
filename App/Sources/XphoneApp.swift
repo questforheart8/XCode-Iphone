@@ -122,7 +122,7 @@ struct ProjectsView: View {
         .moves(with: app.importing)
         .navigationTitle("Projects")
         .task { await app.lookForNews() }
-        .refreshable { await app.reload(); await app.lookForNews() }
+        .refreshable { app.reload(); await app.lookForNews() }
         .searchable(text: $search, prompt: "Search Projects")
         .modifier(ProjectBars(space: space, showSettings: { app.showsSettings = true }) { add })
         .sheet(isPresented: $showsNew) { NewProjectView().environmentObject(app).growsOut(of: "add", in: space) }
