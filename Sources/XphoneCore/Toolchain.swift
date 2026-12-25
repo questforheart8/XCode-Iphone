@@ -67,6 +67,35 @@ public struct SDKLayout: Sendable {
             ]
         }
         for path in moduleSearchPaths { arguments += ["-I", path.path] }
+        // Swift's own C modules, such as SwiftShims, and clang's headers. See `noFolderSearch`.
+        arguments += ["-I", swiftResources.appendingPathComponent("shims").path,
+                      "-Xcc", "-isystem", "-Xcc", swiftResources.appendingPathComponent("clang/include").path]
+        arguments += (Self.noFolderSearch + moduleMapArguments).flatMap { ["-Xcc", "-Xclang", "-Xcc", $0] }
         return arguments + extraSwiftFlags
+    }
+
+    /// Clang can also look for modules in the folders inside a search folder. On the iPhone the built-in compiler doesn't
+    /// find anything that way, so it is off everywhere: what works on a computer then also works on the phone.
+    static let noFolderSearch = ["-fno-modulemap-allow-subdirectory-search"]
+
+    /// Names the SDK's modules that only that search would find.
+    var moduleMapArguments: [String] {
+        guard let include = sdk?.appendingPathComponent("usr/include"),
+              let folders = try? FileManager.default.contentsOfDirectory(atPath: include.path) else { return [] }
+        return folders.sorted().compactMap { folder in
+            let map = include.appendingPathComponent(folder + "/module.modulemap")
+            guard let text = try? String(contentsOf: map, encoding: .utf8), Self.modules(in: text).contains(where: { $0 != folder }) else { return nil }
+            return "-fmodule-map-file=" + map.path
+        }
+    }
+
+    /// The outermost modules of a module map.
+    static func modules(in map: String) -> [String] {
+        map.components(separatedBy: "\n").compactMap { line in
+            guard let first = line.first, !first.isWhitespace else { return nil }
+            let words = line.split(whereSeparator: { " \t[{".contains($0) }).map(String.init)
+            guard let place = words.firstIndex(of: "module"), place + 1 < words.count, words[..<place].allSatisfy(["framework", "explicit"].contains) else { return nil }
+            return words[place + 1].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        }
     }
 }

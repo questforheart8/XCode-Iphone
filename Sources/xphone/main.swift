@@ -23,8 +23,12 @@ let paths = arguments.map { URL(fileURLWithPath: $0) }
 let toolchain = paths.last!
 let store = SDKStore(root: toolchain.appendingPathComponent("sdk"), swiftResources: toolchain.appendingPathComponent("swift"))
 
-func compiler(_ bin: URL, _ linker: URL) -> CommandLineCompiler {
-    CommandLineCompiler(frontend: bin.appendingPathComponent("swift-frontend"), clang: bin.appendingPathComponent("clang"), linker: linker)
+/// With XPHONE_ENGINE, the app's own compiler library does the work, in this process and in the same way as on the iPhone.
+func compiler(_ bin: URL, _ linker: URL) throws -> Compiler {
+    #if canImport(Darwin)
+    if let engine = ProcessInfo.processInfo.environment["XPHONE_ENGINE"] { return try EmbeddedCompiler(engine: URL(fileURLWithPath: engine)) }
+    #endif
+    return CommandLineCompiler(frontend: bin.appendingPathComponent("swift-frontend"), clang: bin.appendingPathComponent("clang"), linker: linker)
 }
 
 /// No Apple files: an open-source standard library module, hand-written UIKit declarations and link stubs.
@@ -46,14 +50,14 @@ do {
         try store.importXcode(paths[0]) { part in
             if Int(part * 20) > shown { shown = Int(part * 20); print("\(shown * 5)%") }
         }
-    case "prepare": try store.prepare(with: compiler(paths[0], paths[1]), progress: { print($0) })
+    case "prepare": try store.prepare(with: try compiler(paths[0], paths[1]), progress: { print($0) })
     case "new":
         let template: ProjectTemplate = arguments[0] == "UIKit" ? .uiKit : .swiftUI
         print(try template.create(named: arguments[1], bundleIdentifier: "com.xphone.\(arguments[1])", in: paths[2]).path)
     default:
         let project = try Project.read(paths[0])
         project.warnings.forEach { print("warning: \($0)") }
-        let output = try Builder(compiler: compiler(paths[2], paths[3]), layout: isProof ? proofLayout() : store.layout())
+        let output = try Builder(compiler: try compiler(paths[2], paths[3]), layout: isProof ? proofLayout() : store.layout())
             .build(project, in: paths[1], progress: { print($0) })
         output.diagnostics.forEach { print($0) }
         print("Built \(output.ipa.path)")

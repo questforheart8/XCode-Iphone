@@ -309,7 +309,7 @@ public struct Builder {
         for folder in project.headerFolders { arguments += ["-I", folder.path] }
         if ext.hasPrefix("m") {
             arguments += ["-fobjc-runtime=ios-\(project.deploymentTarget)", "-fobjc-arc", "-fobjc-exceptions",
-                          "-fmodules", "-fimplicit-module-maps", "-fmax-type-align=16"]
+                          "-fmodules", "-fimplicit-module-maps", "-fmax-type-align=16"] + SDKLayout.noFolderSearch + layout.moduleMapArguments
         }
         if language.hasSuffix("++") {
             arguments += ["-std=gnu++20", "-fcxx-exceptions", "-fexceptions"]
