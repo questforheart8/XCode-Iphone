@@ -171,6 +171,32 @@ final class SpecTests: FolderTestCase {
         XCTAssertEqual(try Project.read(folder).swiftFiles.count, 1)
     }
 
+    func testChangingSettings() throws {
+        try write("main.swift")
+        func change(_ spec: String, _ change: (inout AppSettings) -> Void) throws -> String? {
+            try write("project.yml", spec)
+            var settings = AppSettings(try Project.read(folder))
+            change(&settings)
+            try settings.save(in: folder)
+            XCTAssertEqual(AppSettings(try Project.read(folder)), settings)
+            return text("project.yml")
+        }
+        let head = "# My app\ntargets:\n  A: # the app\n    type: application\n    platform: iOS\n    sources: main.swift\n"
+        XCTAssertEqual(try change(head + "    settings:\n      base:\n        MARKETING_VERSION: '1.0' # shown\n        PRODUCT_BUNDLE_IDENTIFIER: a.b\n    deploymentTarget: \"17.0\"\n") {
+            ($0.version, $0.bundleIdentifier, $0.deploymentTarget, $0.buildNumber) = ("2.1", "c.d", "18.0", "7")
+        }, head + "    settings:\n      base:\n        CURRENT_PROJECT_VERSION: \"7\"\n        MARKETING_VERSION: \"2.1\" # shown\n        PRODUCT_BUNDLE_IDENTIFIER: c.d\n    deploymentTarget: \"18.0\"\n")
+        XCTAssertEqual(try change(head) { $0.displayName = "Cats & Dogs" },
+                       head.replacingOccurrences(of: "# the app\n", with: "# the app\n    settings:\n      base:\n        INFOPLIST_KEY_CFBundleDisplayName: \"Cats & Dogs\"\n"))
+        let info = head + "    info:\n      path: Info.plist\n      properties:\n        CFBundleShortVersionString: \"1.0\"\n        X: [a]\nsettings:\n  CURRENT_PROJECT_VERSION: 3\n"
+        XCTAssertEqual(try change(info) { ($0.version, $0.buildNumber, $0.displayName) = ("1.1", "4", "Cat") },
+                       info.replacingOccurrences(of: "\"1.0\"", with: "\"1.1\"").replacingOccurrences(of: ": 3", with: ": \"4\"")
+                        .replacingOccurrences(of: "properties:\n", with: "properties:\n        CFBundleDisplayName: Cat\n"))
+        // A short form that can't be changed line by line stays as it was.
+        let short = "targets:\n  A: {type: application, platform: iOS, sources: main.swift}\n"
+        XCTAssertThrowsError(try change(short) { $0.version = "9" })
+        XCTAssertEqual(text("project.yml"), short)
+    }
+
     // MARK: Locked versions
 
     func testLockedVersions() throws {
@@ -206,6 +232,36 @@ final class SpecTests: FolderTestCase {
         do { try await store.download(for: folder); XCTFail("nothing was thrown") } catch {}
         let paths = await asked.paths
         XCTAssertEqual(paths, ["/repos/a/log/zipball/abc123"])
+    }
+    func testLocksNewVersions() async throws {
+        try write("project.yml", "packages:\n  Log: {url: https://github.com/a/log.git, from: 1.0.0}\n  Net: {url: https://github.com/a/net, branch: main}\ntargets:\n  A: {type: application, platform: iOS, sources: main.swift, dependencies: [{package: Log}]}")
+        let source = root.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data("let package = Package(name: \"Log\", targets: [])".utf8).write(to: source.appendingPathComponent("Package.swift"))
+        let zip = root.appendingPathComponent("repo.zip")
+        try Zip.pack(folder: source, as: "repo", executables: [], to: zip)
+        let archive = try Data(contentsOf: zip), asked = Asked()
+        let store = PackageStore(project: folder, http: { request in
+            let path = request.url!.path
+            await asked.add(path)
+            let body = path.contains("zipball") ? archive : path.hasSuffix("tags")
+                ? Data(#"[{"name": "2.0.0", "commit": {"sha": "two"}}, {"name": "v1.3", "commit": {"sha": "one"}}]"#.utf8) : Data(#"{"sha": "tip"}"#.utf8)
+            return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        XCTAssertTrue(PackageStore.hasPackages(folder))
+        try await store.download(for: folder)
+        var paths = await asked.paths
+        XCTAssertEqual(paths, ["/repos/a/log/tags", "/repos/a/log/zipball/one", "/repos/a/net/commits/main", "/repos/a/net/zipball/tip"])
+        let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(text("Package.resolved")).utf8)) as? [String: Any])
+        let states = (file["pins"] as? [[String: Any]])?.compactMap { $0["state"] as? [String: String] }
+        XCTAssertEqual(states, [["revision": "one", "version": "1.3.0"], ["revision": "tip", "branch": "main"]])
+        // Everything is here and locked, so nothing is asked again until someone wants newer versions.
+        try await store.download(for: folder)
+        paths = await asked.paths
+        XCTAssertEqual(paths.count, 4)
+        try await store.download(for: folder, newest: true)
+        paths = await asked.paths
+        XCTAssertEqual(paths.count, 6)
     }
     private actor Asked {
         var paths: [String] = []

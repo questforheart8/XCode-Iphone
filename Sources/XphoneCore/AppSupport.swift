@@ -1,13 +1,13 @@
 import Foundation
 
-/// C code added to an app for things that Apple's asset catalog file would do: Dark Mode versions of pictures, and the
-/// accent colour. It declares what it needs itself, so it compiles without any SDK headers.
+/// C code added to an app for things that Apple's asset catalog file would do: Dark Mode versions of pictures, pictures
+/// that only give a shape, and the accent colour. It declares what it needs itself, so it compiles without any SDK headers.
 enum AppSupport {
     /// Goes at the end of the name of a picture's dark version.
     static let darkMark = "-xphone-dark"
 
-    static func source(darkPictures: Bool, accent: AssetCatalog.Color?) -> String? {
-        guard darkPictures || accent != nil else { return nil }
+    static func source(darkPictures: Bool, templates: [String] = [], accent: AssetCatalog.Color?) -> String? {
+        guard darkPictures || !templates.isEmpty || accent != nil else { return nil }
         var parts = ["""
         typedef void *id;
         typedef void *SEL;
@@ -21,12 +21,20 @@ enum AppSupport {
         }
 
         """]
-        if darkPictures {
+        if darkPictures || !templates.isEmpty {
             parts.append("""
             extern id class_getInstanceMethod(id, SEL);
             extern id method_setImplementation(id, id);
             static id (*find)(id, SEL, id);
 
+            /* Pictures that only give a shape take the colour of what they are in. */
+            static id shaped(id picture, id name) {
+                static const char *const names[] = { \(templates.map { AssetSymbols.quoted($0) + ", " }.joined())0 };
+                const char *own = CALL(const char *)(name, sel_registerName("UTF8String"));
+                for (int i = 0; own && names[i]; i++)
+                    if (!__builtin_strcmp(own, names[i])) return CALL(id, long)(picture, sel_registerName("imageWithRenderingMode:"), 2);
+                return picture;
+            }
             static id style(long value) {
                 return CALL(id, long)(objc_getClass("UITraitCollection"), sel_registerName("traitCollectionWithUserInterfaceStyle:"), value);
             }
@@ -35,14 +43,14 @@ enum AppSupport {
                 id light = find(owner, name, wanted);
                 if (!light || !wanted) return light;
                 id dark = find(owner, name, CALL(id, id)(wanted, sel_registerName("stringByAppendingString:"), text("\(darkMark)")));
-                if (!dark) return light;
+                if (!dark) return shaped(light, wanted);
                 id both = CALL(id)(CALL(id)(CALL(id)(objc_getClass("UIImageAsset"), sel_registerName("alloc")), sel_registerName("init")), sel_registerName("autorelease"));
                 SEL add = sel_registerName("registerImage:withTraitCollection:");
                 CALL(void, id, id)(both, add, light, style(1));
                 CALL(void, id, id)(both, add, dark, style(2));
                 id now = CALL(id)(objc_getClass("UITraitCollection"), sel_registerName("currentTraitCollection"));
                 id result = CALL(id, id)(both, sel_registerName("imageWithTraitCollection:"), now);
-                return result ? result : light;
+                return shaped(result ? result : light, wanted);
             }
             __attribute__((constructor)) static void xphone_dark_pictures(void) {
                 id method = class_getInstanceMethod(objc_getMetaClass("UIImage"), sel_registerName("imageNamed:"));

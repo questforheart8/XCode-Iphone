@@ -21,11 +21,12 @@ jobs:
       - run: tar -czf swift.tar.gz -C .toolchain/proof swift
       - uses: actions/upload-artifact@v4
         with: { name: swift-folder, path: swift.tar.gz, if-no-files-found: error }
+  # Xphone itself uses the newest SDK, for Liquid Glass. The apps it compiles use the iOS 26.5 SDK, which fits its compiler.
   app:
     needs: swift-folder
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
-    env: { DEVELOPER_DIR: /Applications/Xcode_26.5.app }
+    env: { DEVELOPER_DIR: /Applications/Xcode_27.2.app }
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v5

@@ -4,25 +4,63 @@ import UniformTypeIdentifiers
 import XphoneCore
 
 struct ProjectView: View {
+    enum Place: Hashable { case files, gitHub, terminal, settings, build }
     @ObservedObject var workspace: Workspace
     @EnvironmentObject private var app: AppModel
     @Environment(\.horizontalSizeClass) private var width
+    @State private var place = Place.files
 
     var body: some View {
-        TabView {
-            Group {
-                if width == .regular { DeskView(workspace: workspace) } else { FolderView(workspace: workspace, folder: workspace.folder) }
+        tabs.modifier(BuildAccessory(workspace: workspace, isHidden: place == .build) { place = .build })
+            .feelsBuilds(of: workspace)
+            .onAppear(perform: workspace.startFollowing)
+    }
+
+    private var errors: Int { workspace.issues.filter { $0.severity == .error }.count }
+
+    @ViewBuilder private var tabs: some View {
+        if #available(iOS 18, *) {
+            TabView(selection: $place) {
+                Tab("Files", systemImage: "folder", value: Place.files) { files }
+                Tab("GitHub", systemImage: "arrow.triangle.branch", value: Place.gitHub) { gitHub }
+                Tab("Terminal", systemImage: "terminal", value: Place.terminal) { terminal }
+                Tab("Project", systemImage: "slider.horizontal.3", value: Place.settings) { settings }
+                Tab("Build", systemImage: "hammer", value: Place.build, role: buildRole) { build }.badge(errors)
             }
-            .tabItem { Label("Files", systemImage: "folder") }
-            BuildView(workspace: workspace).tabItem { Label("Build", systemImage: "hammer") }.badge(workspace.issues.filter { $0.severity == .error }.count)
-            GitHubView(workspace: workspace).tabItem { Label("GitHub", systemImage: "arrow.triangle.branch") }
-            TerminalView(model: app.terminal, folder: workspace.folder).tabItem { Label("Terminal", systemImage: "terminal") }
-            ProjectSettingsView(workspace: workspace).tabItem { Label("Project", systemImage: "slider.horizontal.3") }
+            .tabViewStyle(.sidebarAdaptable)
+            .shrinkingTabBar()
+        } else {
+            TabView(selection: $place) {
+                files.tabItem { Label("Files", systemImage: "folder") }.tag(Place.files)
+                gitHub.tabItem { Label("GitHub", systemImage: "arrow.triangle.branch") }.tag(Place.gitHub)
+                terminal.tabItem { Label("Terminal", systemImage: "terminal") }.tag(Place.terminal)
+                settings.tabItem { Label("Project", systemImage: "slider.horizontal.3") }.tag(Place.settings)
+                build.tabItem { Label("Build", systemImage: "hammer") }.badge(errors).tag(Place.build)
+            }
         }
-        .navigationTitle(workspace.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .navigationBarTrailing) { BuildButton(workspace: workspace) } }
-        .onAppear(perform: workspace.startFollowing)
+    }
+
+    /// iOS 27 can set one tab apart from the others.
+    @available(iOS 18, *) private var buildRole: TabRole? { if #available(iOS 27, *) { return .prominent } else { return nil } }
+
+    private var files: some View {
+        page { if width == .regular { DeskView(workspace: workspace) } else { FolderView(workspace: workspace, folder: workspace.folder) } }
+    }
+    private var gitHub: some View { page { GitHubView(workspace: workspace) } }
+    private var terminal: some View { page { TerminalView(model: app.terminal, folder: workspace.folder) } }
+    private var settings: some View { page { ProjectSettingsView(workspace: workspace) } }
+    private var build: some View { page { BuildView(workspace: workspace) } }
+
+    private func page<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        NavigationStack {
+            content()
+                .navigationTitle(workspace.name)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) { Button { app.current = nil } label: { Label("Projects", systemImage: "square.grid.2x2") } }
+                    ToolbarItem(placement: .navigationBarTrailing) { BuildButton(workspace: workspace) }
+                }
+        }
     }
 }
 
@@ -52,7 +90,6 @@ struct FolderView: View {
         }
     }
     private var scope: FileScope { workspace.scope }
-    private var isCatalog: Bool { folder.pathExtension == "xcassets" }
 
     var body: some View {
         List {
@@ -79,24 +116,25 @@ struct FolderView: View {
                 if matches.isEmpty { Text("Nothing found.").foregroundStyle(.secondary) }
             }
         }
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search in files", text: $search).textInputAutocapitalization(.never).autocorrectionDisabled()
-                if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill") } }
-                Menu {
-                    if isCatalog {
-                        Button { isImporting = true } label: { Label("Add a picture", systemImage: "photo") }
-                    } else {
+        .bottomBar {
+            GlassGroup {
+                HStack(spacing: 8) {
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Search in files", text: $search).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Clear") }
+                    }
+                    .padding(.horizontal, 14).frame(height: 44).floating(in: Capsule(), isInteractive: true)
+                    Menu {
                         Button { begin(.file, "New.swift") } label: { Label("New file", systemImage: "doc.badge.plus") }
                         Button { begin(.view, "NewView") } label: { Label("New SwiftUI view", systemImage: "square.stack") }
                         Button { isImporting = true } label: { Label("Import files", systemImage: "square.and.arrow.down") }
-                    }
-                    Button { begin(.folder, "New Folder") } label: { Label("New folder", systemImage: "folder.badge.plus") }
-                } label: { Image(systemName: "plus.circle.fill").font(.title2) }
+                        Button { begin(.folder, "New Folder") } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                    } label: { Image(systemName: "plus").font(.title3).frame(width: 44, height: 44) }
+                        .floating(in: Circle(), isInteractive: true).accessibilityLabel("Add")
+                }
             }
-            .padding(10)
-            .background(.bar)
+            .padding(.horizontal).padding(.vertical, 8)
         }
         .navigationTitle(folder.lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
@@ -115,7 +153,7 @@ struct FolderView: View {
             Button("OK") { finish(kind) }
             Button("Cancel", role: .cancel) {}
         }
-        .fileImporter(isPresented: $isImporting, allowedContentTypes: isCatalog ? [.png, .jpeg] : [.item, .folder], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item, .folder], allowsMultipleSelection: true) { result in
             if case .success(let files) = result { bringIn(files) }
         }
         .confirmationDialog("Delete \(doomed?.lastPathComponent ?? "")?", isPresented: .init(get: { doomed != nil }, set: { if !$0 { doomed = nil } }),
@@ -125,8 +163,9 @@ struct FolderView: View {
     }
 
     @ViewBuilder private func destination(_ item: URL) -> some View {
-        if scope.isFolder(item) { FolderView(workspace: workspace, folder: item) }
-        else if ["png", "jpg", "jpeg", "heic", "gif", "webp"].contains(item.pathExtension.lowercased()) { PictureView(url: item) }
+        if scope.isFolder(item) {
+            if item.pathExtension == "xcassets" { CatalogView(workspace: workspace, folder: item) } else { FolderView(workspace: workspace, folder: item) }
+        } else if PictureView.types.contains(item.pathExtension.lowercased()) { PictureView(url: item) }
         else if item.pathExtension.lowercased() == "plist" { PlistView(url: item, workspace: workspace) }
         else { EditorView(item, workspace: workspace) }
     }
@@ -201,31 +240,25 @@ struct FolderView: View {
             for file in files {
                 let isScoped = file.startAccessingSecurityScopedResource()
                 defer { if isScoped { file.stopAccessingSecurityScopedResource() } }
-                if isCatalog {
-                    // A picture in a catalog is a folder with a note about its sizes.
-                    let set = folder.appendingPathComponent(file.deletingPathExtension().lastPathComponent + ".imageset")
-                    try FileManager.default.createDirectory(at: set, withIntermediateDirectories: false)
-                    try FileManager.default.copyItem(at: file, to: set.appendingPathComponent(file.lastPathComponent))
-                    let contents: [String: Any] = ["images": [["filename": file.lastPathComponent, "idiom": "universal"]], "info": ["author": "xcode", "version": 1]]
-                    try JSONSerialization.data(withJSONObject: contents, options: .prettyPrinted).write(to: set.appendingPathComponent("Contents.json"))
-                } else {
-                    let target = folder.appendingPathComponent(file.lastPathComponent)
-                    try FileManager.default.copyItem(at: file, to: target)
-                    for new in scope.isFolder(target) ? try scope.files(in: target) : [target] { try update { try $0.add(new) } }
-                }
+                let target = folder.appendingPathComponent(file.lastPathComponent)
+                try FileManager.default.copyItem(at: file, to: target)
+                for new in scope.isFolder(target) ? try scope.files(in: target) : [target] { try update { try $0.add(new) } }
             }
         }
     }
 }
 
 struct PictureView: View {
+    static let types = ["png", "jpg", "jpeg", "heic", "gif", "webp", "pdf", "svg"]
     let url: URL
     var body: some View {
         Group {
-            if let image = UIImage(contentsOfFile: url.path) {
+            if let image = Live.picture(url) {
                 VStack {
                     Image(uiImage: image).resizable().scaledToFit().padding()
-                    Text("\(Int(image.size.width * image.scale)) × \(Int(image.size.height * image.scale)) pixels").foregroundStyle(.secondary)
+                    if !["pdf", "svg"].contains(url.pathExtension.lowercased()) {
+                        Text("\(Int(image.size.width * image.scale)) × \(Int(image.size.height * image.scale)) pixels").foregroundStyle(.secondary)
+                    }
                 }
             } else { Text("This picture can't be shown.") }
         }
@@ -244,7 +277,7 @@ struct BuildView: View {
         List {
             Section {
                 switch workspace.state {
-                case .idle: Button("Build IPA", action: workspace.startBuild)
+                case .idle: Button(action: workspace.startBuild) { Label("Build IPA", systemImage: "hammer.fill").frame(maxWidth: .infinity).padding(.vertical, 6) }.glassButton(isMain: true).listRowBackground(Color.clear)
                 case .working(let step):
                     HStack { ProgressView().padding(.trailing, 6); Text(step) }
                     Button("Stop", action: workspace.stopBuild)
@@ -334,11 +367,8 @@ struct ProjectSettingsView: View {
     @EnvironmentObject private var app: AppModel
     @State private var project: Project?
     @State private var problem: String?
-    @State private var title = ""
-    @State private var identifier = ""
-    @State private var version = ""
-    @State private var number = ""
-    @State private var system = ""
+    @State private var values: AppSettings?
+    @State private var packageNote: String?
     @State private var picked: PhotosPickerItem?
     @State private var isImportingCrash = false
     @State private var isImportingLog = false
@@ -346,8 +376,6 @@ struct ProjectSettingsView: View {
     @State private var apps: [Project.App] = []
     @State private var chosen: Project.App?
     @State private var place = Project.SettingsPlace.none
-
-    private var hasProjectFile: Bool { place == .xcodeProject }
 
     var body: some View {
         Form {
@@ -360,21 +388,29 @@ struct ProjectSettingsView: View {
                 } footer: { Text("This folder has \(apps.count) iPhone apps. The choice stays on this iPhone.") }
             }
             Section {
-                field("Name", $title)
-                field("Bundle ID", $identifier)
-                field("Version", $version)
-                field("Build", $number)
-                field("Oldest iOS", $system)
-                Button("Save", action: save).disabled(!hasProjectFile || project == nil)
+                field("Name", \.displayName)
+                field("Bundle ID", \.bundleIdentifier)
+                field("Version", \.version)
+                field("Build", \.buildNumber)
+                field("Oldest iOS", \.deploymentTarget)
+                Button("Save", action: save).disabled(place == .none || values == nil || values == project.map(AppSettings.init))
             } footer: {
-                if place == .spec { Text("These settings come from project.yml. Change them in that file.") }
+                if place == .spec { Text("These settings are saved in project.yml. Everything else in that file stays as it is.") }
                 if place == .none { Text("This folder has no Xcode project, so its settings come from the folder's name.") }
             }
             Section("Icon") {
-                if let icon = project?.icon, let image = UIImage(contentsOfFile: icon.path) {
+                if let icon = project?.icon, let image = Live.picture(icon) {
                     Image(uiImage: image).resizable().frame(width: 72, height: 72).clipShape(RoundedRectangle(cornerRadius: 16))
                 }
-                PhotosPicker("Choose a picture", selection: $picked, matching: .images)
+                if project?.icon?.pathExtension == "icon" {
+                    Text("This icon was made in Icon Composer. Xphone draws it flat, without the glass effect.").font(.footnote).foregroundStyle(.secondary)
+                } else { PhotosPicker("Choose a picture", selection: $picked, matching: .images) }
+            }
+            if PackageStore.hasPackages(workspace.folder) {
+                Section {
+                    Button("Update the packages", action: updatePackages).disabled(workspace.isBuilding)
+                    if let packageNote { Text(packageNote).font(.footnote).foregroundStyle(.secondary) }
+                } header: { Text("Packages") } footer: { Text("Builds always use the versions in Package.resolved. This looks for newer ones that the project's rules allow.") }
             }
             Section {
                 Toggle("Save what the app prints", isOn: .init(get: { workspace.keepsLog }, set: { workspace.keepsLog = $0 }))
@@ -399,7 +435,8 @@ struct ProjectSettingsView: View {
                 }
             }
         }
-        .onAppear(perform: load)
+        // Text that isn't saved yet stays when the person comes back.
+        .onAppear { if values == nil || values == project.map(AppSettings.init) { load() } }
         .onChange(of: picked) { item in
             Task {
                 guard let data = try? await item?.loadTransferable(type: Data.self), let image = UIImage(data: data), let png = Live.squarePNG(image, 1024) else { return }
@@ -409,8 +446,18 @@ struct ProjectSettingsView: View {
         }
     }
 
-    private func field(_ name: String, _ value: Binding<String>) -> some View {
-        LabeledContent(name) { TextField(name, text: value).multilineTextAlignment(.trailing).autocorrectionDisabled().textInputAutocapitalization(.never).disabled(!hasProjectFile) }
+    private func field(_ name: String, _ path: WritableKeyPath<AppSettings, String>) -> some View {
+        LabeledContent(name) {
+            TextField(name, text: .init(get: { values?[keyPath: path] ?? "" }, set: { values?[keyPath: path] = $0 }))
+                .multilineTextAlignment(.trailing).autocorrectionDisabled().textInputAutocapitalization(.never).disabled(place == .none || values == nil)
+        }
+    }
+
+    private func updatePackages() {
+        packageNote = nil
+        Task {
+            do { packageNote = try await workspace.updatePackages() } catch { packageNote = error.localizedDescription }
+        }
     }
 
     /// Two project files can both have an app of the same name.
@@ -430,19 +477,17 @@ struct ProjectSettingsView: View {
         chosen = (try? Project.chosenApp(in: workspace.folder)) ?? nil
         do {
             let new = try Project.read(workspace.folder)
-            (project, problem) = (new, nil)
-            (title, identifier, version, number, system) = (new.displayName, new.bundleIdentifier, new.version, new.buildNumber, new.deploymentTarget)
+            (project, problem, values) = (new, nil, AppSettings(new))
         } catch {
-            (project, problem) = (nil, error.localizedDescription)
+            (project, problem, values) = (nil, error.localizedDescription, nil)
         }
     }
 
     private func save() {
-        app.attempt {
-            guard var editor = try ProjectEditor(workspace.folder) else { return }
-            try editor.set(["INFOPLIST_KEY_CFBundleDisplayName": title, "PRODUCT_BUNDLE_IDENTIFIER": identifier, "MARKETING_VERSION": version,
-                            "CURRENT_PROJECT_VERSION": number, "IPHONEOS_DEPLOYMENT_TARGET": system])
-        }
+        // project.yml may be open in an editor.
+        NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
+        app.attempt { try values?.save(in: workspace.folder) }
+        NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
         load()
         if let wrong = project?.settingsProblem { problem = wrong }
     }

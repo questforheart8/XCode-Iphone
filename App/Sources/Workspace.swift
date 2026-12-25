@@ -19,6 +19,8 @@ final class Workspace: ObservableObject, Identifiable {
 
     let folder: URL
     unowned let app: AppModel
+    /// How the last build ended.
+    enum Outcome { case built, failed }
     @Published private(set) var state = State.idle
     @Published private(set) var issues: [Diagnostic] = []
     /// Parts of the project that the app will be missing.
@@ -33,6 +35,15 @@ final class Workspace: ObservableObject, Identifiable {
     var scope: FileScope { FileScope(folder) }
     var sync: GitHubSync { app.gitHub(at: folder) }
     var isBuilding: Bool { if case .working = state { return true } else { return false } }
+    var outcome: Outcome? {
+        switch state {
+        case .built: return .built
+        case .failed: return .failed
+        default: return nil
+        }
+    }
+    /// Whether there is a build to tell about.
+    var hasNews: Bool { isBuilding || outcome != nil }
     var canReport: Bool { hasBuilt && !isBuilding }
     var keepsLog: Bool {
         get { options.keepsLog }
@@ -77,7 +88,7 @@ final class Workspace: ObservableObject, Identifiable {
         // Text that is still being typed must be part of the build.
         NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
         do {
-            let ipa: URL = try await app.awake {
+            let ipa: URL = try await app.awake("Building \(name)", stop: { stop.set() }) {
                 try await PackageStore(project: folder, token: app.token, http: Live.http).download(for: folder) { step in
                     print(step)
                     Task { @MainActor in self.report(step) }
@@ -100,7 +111,22 @@ final class Workspace: ObservableObject, Identifiable {
         }
     }
 
-    private func report(_ step: String) { if isBuilding { state = .working(step) } }
+    private func report(_ step: String) {
+        guard isBuilding else { return }
+        state = .working(step)
+        BackgroundWork.shared.note(step)
+    }
+
+    /// Moves the project's packages to the newest versions that its rules allow. Gives what happened.
+    func updatePackages() async throws -> String {
+        guard !isBuilding else { throw Problem(text: "Wait until the build is done.") }
+        state = .working("Looking for new versions")
+        defer { state = .idle }
+        let hasNew = try await PackageStore(project: folder, token: app.token, http: Live.http).download(for: folder, newest: true) { step in
+            Task { @MainActor in self.report(step) }
+        }
+        return hasNew ? "The packages have new versions. The next build uses them." : "The packages already have their newest versions."
+    }
 
     private func remember(_ error: Error) -> Error {
         (lastError, hasBuilt) = (error, true)

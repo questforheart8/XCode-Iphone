@@ -110,6 +110,28 @@ final class SyncTests: FolderTestCase {
         XCTAssertEqual(TextDiff(from: long("a"), to: long("b")).added, 20_000)
     }
 
+    func testUndoingOneChange() async throws {
+        for (old, new) in [("a\nb\nc\nd\ne\n", "a\nB\nc\nd\nx\ny\ne\n"), ("a\nb\nc\nd", "b\nc\nd\ne\n"), ("a\nb\nc\n", "a\n"), ("a\r\nb\r\n", "a\r\nc\r\nb\r\nd"), ("x\n\nx\n", "x\nx\n")] {
+            var text = new, steps = 0
+            // Taking back one change after the other ends at the old text, whichever comes first.
+            for first in [true, false] {
+                (text, steps) = (new, 0)
+                while case let shown = TextDiff(from: old, to: text), !shown.lines.isEmpty, let line = first ? shown.lines.first(where: { shown.changeStarts.contains($0.id) }) : shown.lines.last(where: { shown.changeStarts.contains($0.id) }), steps < 9 {
+                    text = TextDiff.undoing(shown.change(of: line), from: old, to: text)
+                    steps += 1
+                }
+                XCTAssertEqual(text, old)
+            }
+        }
+        try await start()
+        try write("App.swift", "zero\none\ntwo\n")
+        let shown = try await sync.changedLines("App.swift"), diff = try XCTUnwrap(shown)
+        XCTAssertEqual(diff.changeStarts.count, 2)
+        try await sync.undo(diff.change(of: diff.lines[0]), in: "App.swift", shown: diff)
+        XCTAssertEqual(text("App.swift"), "one\ntwo\n")
+        await assertThrows(GitHubSync.SyncError.changedAgain) { try await self.sync.undo(diff.change(of: diff.lines[0]), in: "App.swift", shown: diff) }
+    }
+
     func testBothSidesChanged() async throws {
         try await start()
         try write("App.swift", "mine")

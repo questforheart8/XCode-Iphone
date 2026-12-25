@@ -6,19 +6,19 @@ It has a project browser, a code editor, a terminal, and two-way syncing with Gi
 
 ## Status
 
-- **Tested on Linux, with the same compiler version:** reading Xcode projects and XcodeGen's `project.yml`, locked package versions, showing and undoing changes, commit history, finding and renaming names, tidying indentation, debug settings, compiling and linking, packages, frameworks, extensions, the IPA, the terminal, and syncing against a stand-in for GitHub.
+- **Tested on Linux, with the same compiler version:** reading Xcode projects and XcodeGen's `project.yml`, locked package versions, SVG pictures and Icon Composer icons, editing asset catalogs and `project.yml`, showing and undoing changes, commit history, finding and renaming names, tidying indentation, debug settings, compiling and linking, packages, frameworks, extensions, the IPA, the terminal, and syncing against a stand-in for GitHub.
 - **Written, never compiled or run:** the app's screens in `App/`, and the compiler running inside an app.
 - **Never tried with Apple's real iOS SDK:** SwiftUI, asset colours, Dark Mode pictures, the accent colour, plural forms and Core Data.
 
 ## What it needs
 
-- iOS 16 or later.
+- iOS 16 or later. Liquid Glass, builds that go on in the background and the build status above the tab bar need iOS 26. Dragging file tabs into another order needs iOS 27.
 - The iOS 26.5 SDK, which can't be shared. Download `Xcode_26.5_Apple_silicon.xip` from Apple with your own account, and choose it in Xphone's settings. Xphone takes out only the SDK.
 - A GitHub token, only for private repositories and for sending. It is kept in the keychain.
 
 ## What it can't build
 
-Storyboards, xib files, SVG pictures, Icon Composer icons, Metal shaders, Core ML models, SwiftData and other code that needs Swift macros (`@Observable`, `@Entry` and `#Preview` do work), ready-made binary frameworks, and build scripts. Projects must be for iPhone or iPad.
+Storyboards, xib files, SVG pictures with text, filters or patterns, Metal shaders, Core ML models, SwiftData and other code that needs Swift macros (`@Observable`, `@Entry` and `#Preview` do work), ready-made binary frameworks, and build scripts. Icon Composer icons become flat pictures, without the glass effect. Projects must be for iPhone or iPad.
 
 ## Layout
 
@@ -43,6 +43,6 @@ swift run xphone build --proof Examples/HelloXphone /tmp/hello "$SWIFT" /usr/lib
 
 ## Build Xphone itself
 
-The "Build Xphone" GitHub action is started by hand. It makes Swift's module folder on Linux, builds the app on a Mac with `scripts/build-app.sh`, and separately builds the examples against the real SDK with `scripts/check-sdk.sh`.
+The "Build Xphone" GitHub action is started by hand. It makes Swift's module folder on Linux, builds the app on a Mac with Xcode 27.2 and `scripts/build-app.sh`, and separately builds the examples against the real SDK with `scripts/check-sdk.sh`.
 
 See [docs/compiler-choice.md](docs/compiler-choice.md) for why this compiler was chosen.

@@ -14,11 +14,12 @@ public struct GitHubSync: Sendable {
     public enum SyncError: Error, LocalizedError, Equatable {
         case badName, notConnected, unchanged(String), nothingToPush, pullFirst, unpushed, tooLarge
         case damaged(String), mergeConflict(String)
-        case conflicts([String]), service(Int, String)
+        case conflicts([String]), service(Int, String), changedAgain
         public var errorDescription: String? {
             switch self {
             case .badName: return "Write the repository as owner/name."
             case .notConnected: return "This project isn't connected to GitHub."
+            case .changedAgain: return "The file changed in the meantime. Look at its changes again."
             case .unchanged(let path): return "\(path) has no changes."
             case .nothingToPush: return "There are no changes to push."
             case .pullFirst: return "GitHub has newer changes. Pull first."
@@ -134,6 +135,14 @@ public struct GitHubSync: Sendable {
         func text(_ data: Data) -> String? { data.prefix(8192).contains(0) ? nil : String(data: data, encoding: .utf8) }
         guard let before = text(old), let after = text(new) else { return nil }
         return TextDiff(from: before, to: after)
+    }
+
+    /// Takes back one change inside a file. `shown` is the comparison the person looked at.
+    public func undo(_ change: [TextDiff.Line], in path: String, shown: TextDiff) async throws {
+        let url = try FileScope(folder).resolve(path)
+        let old = String(decoding: try await original(path) ?? Data(), as: UTF8.self)
+        guard let new = String(data: try Data(contentsOf: url), encoding: .utf8), !change.isEmpty, TextDiff(from: old, to: new) == shown else { throw SyncError.changedAgain }
+        try Data(TextDiff.undoing(change, from: old, to: new).utf8).write(to: url, options: .atomic)
     }
 
     /// Puts one file back as it was at the last sync. A file that is new here is deleted.

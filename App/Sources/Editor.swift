@@ -113,16 +113,18 @@ struct EditorView: View {
     var body: some View {
         VStack(spacing: 0) {
             if isPane {
-                HStack(spacing: 16) { Text(url.lastPathComponent).font(.footnote).lineLimit(1); Spacer(); tools }.padding(.horizontal).padding(.vertical, 6).background(.bar)
+                HStack(spacing: 16) { Text(url.lastPathComponent).font(.footnote).lineLimit(1); Spacer(); outlineMenu; Menu { editing } label: { editLabel } }
+                    .labelStyle(.iconOnly).padding(.horizontal, 14).padding(.vertical, 8).floating(in: Capsule(), isInteractive: true).padding(6)
             }
             if let problem = document.problem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).padding(8).frame(maxWidth: .infinity).background(.yellow.opacity(0.3))
             }
             CodeEditor(document: document, version: document.version, fontSize: fontSize, issues: issues, completion: workspace.completion, jump: jump,
                        onDefinition: showDefinition, onRename: askForName)
-                .ignoresSafeArea(.container, edges: .bottom)
+                // The text goes on behind the glass bars.
+                .ignoresSafeArea(.container, edges: isPane ? .bottom : .vertical)
         }
-        .modifier(PageBar(title: isPane ? nil : url.lastPathComponent) { tools; BuildButton(workspace: workspace) })
+        .modifier(EditorBar(title: isPane ? nil : url.lastPathComponent, workspace: workspace, outline: { outlineMenu }, editing: { editing }))
         .sheet(item: $asked) { asked in DefinitionView(name: asked.name, places: asked.places, workspace: workspace) }
         .alert("Rename \(renamed)", isPresented: $isRenaming) {
             TextField("New name", text: $newName).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -138,7 +140,9 @@ struct EditorView: View {
         .task { await workspace.loadCompletion() }
     }
 
-    @ViewBuilder private var tools: some View {
+    private var editLabel: some View { Label("Edit", systemImage: "wand.and.stars") }
+
+    private var outlineMenu: some View {
         Menu {
             let places = outline
             if places.isEmpty { Text("Nothing to jump to") }
@@ -146,11 +150,12 @@ struct EditorView: View {
                 Button(place.text) { jump = Jump(line: place.line, id: UUID()) }
             }
         } label: { Label("Outline", systemImage: "list.bullet.indent") }
-        Menu {
-            Button { NotificationCenter.default.post(name: CodeTextView.find, object: url) } label: { Label("Find and replace", systemImage: "magnifyingglass") }
-            Button { document.replace(with: CodeTools.indented(document.text, fileExtension: url.pathExtension)) } label: { Label("Tidy the indentation", systemImage: "text.alignleft") }
-                .disabled(!Highlighter.canColor(url.pathExtension))
-        } label: { Label("Edit", systemImage: "wand.and.stars") }
+    }
+
+    @ViewBuilder private var editing: some View {
+        Button { NotificationCenter.default.post(name: CodeTextView.find, object: url) } label: { Label("Find and replace", systemImage: "magnifyingglass") }
+        Button { document.replace(with: CodeTools.indented(document.text, fileExtension: url.pathExtension)) } label: { Label("Tidy the indentation", systemImage: "text.alignleft") }
+            .disabled(!Highlighter.canColor(url.pathExtension))
     }
 
     // MARK: Names
@@ -195,14 +200,42 @@ struct EditorView: View {
 }
 
 /// A title and buttons at the top of the screen, for an editor that has the screen to itself.
-private struct PageBar<Buttons: View>: ViewModifier {
-    let title: String?
-    @ViewBuilder let buttons: () -> Buttons
+private struct EditorBar<Outline: View, Editing: View>: ViewModifier {
+    let title: String?, workspace: Workspace
+    @ViewBuilder let outline: () -> Outline
+    @ViewBuilder let editing: () -> Editing
+
     func body(content: Content) -> some View {
         if let title {
-            content.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItemGroup(placement: .navigationBarTrailing) { buttons() } }
+            // The code gets the whole screen, without the tabs.
+            buttons(content.navigationTitle(title).navigationBarTitleDisplayMode(.inline).toolbar(.hidden, for: .tabBar))
         } else { content }
+    }
+
+    /// The Build button gets a piece of glass of its own. iOS 27 has its own place for things that are needed less.
+    @ViewBuilder private func buttons<Page: View>(_ page: Page) -> some View {
+        if #available(iOS 27, *) {
+            page.toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) { outline() }
+                ToolbarSpacer(.fixed, placement: .navigationBarTrailing)
+                ToolbarItem(placement: .navigationBarTrailing) { BuildButton(workspace: workspace) }
+                ToolbarOverflowMenu { editing() }
+            }
+        } else if #available(iOS 26, *) {
+            page.toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) { outline(); Menu { editing() } label: { Label("Edit", systemImage: "wand.and.stars") } }
+                ToolbarSpacer(.fixed, placement: .navigationBarTrailing)
+                ToolbarItem(placement: .navigationBarTrailing) { BuildButton(workspace: workspace) }
+            }
+        } else {
+            page.toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    outline()
+                    Menu { editing() } label: { Label("Edit", systemImage: "wand.and.stars") }
+                    BuildButton(workspace: workspace)
+                }
+            }
+        }
     }
 }
 
@@ -242,8 +275,13 @@ struct BuildButton: View {
         if workspace.isBuilding {
             Button(action: workspace.stopBuild) { Label("Stop", systemImage: "stop.fill") }
         } else {
-            Button(action: workspace.startBuild) { Label("Build", systemImage: "hammer.fill") }.keyboardShortcut("b")
+            build.keyboardShortcut("b")
         }
+    }
+
+    @ViewBuilder private var build: some View {
+        let button = Button(action: workspace.startBuild) { Label("Build", systemImage: "hammer.fill") }
+        if #available(iOS 26, *) { button.buttonStyle(.glassProminent) } else { button }
     }
 }
 
@@ -503,14 +541,16 @@ final class CodeTextView: UITextView, UITextViewDelegate {
         layoutManager.ensureLayout(forCharacterRange: NSRange(location: 0, length: end))
         let rect = layoutManager.lineFragmentRect(forGlyphAt: layoutManager.glyphIndexForCharacter(at: max(0, min(start, textStorage.length - 1))), effectiveRange: nil)
         let highest = max(0, contentSize.height - bounds.height)
-        setContentOffset(CGPoint(x: 0, y: min(max(0, rect.midY - bounds.height / 3), highest)), animated: false)
+        // The top bar covers the start of the view.
+        setContentOffset(CGPoint(x: 0, y: min(max(-adjustedContentInset.top, rect.midY - bounds.height / 3), highest)), animated: false)
         layoutGutter()
     }
 
     // MARK: Keys above the keyboard
 
     private func button(_ title: String?, _ image: String?, _ action: @escaping () -> Void) -> UIButton {
-        var look = UIButton.Configuration.gray()
+        // The keys lie on one piece of glass, so they need no background of their own.
+        var look = Self.hasGlass ? UIButton.Configuration.plain() : .gray()
         look.title = title
         look.image = image.flatMap { UIImage(systemName: $0) }
         look.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
@@ -518,8 +558,31 @@ final class CodeTextView: UITextView, UITextViewDelegate {
         return UIButton(configuration: look, primaryAction: UIAction(title: title ?? "", image: look.image) { _ in action() })
     }
 
+    private static var hasGlass: Bool { if #available(iOS 26, *) { return true } else { return false } }
+
     private func makeKeys() -> UIView {
-        let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 44), inputViewStyle: .keyboard)
+        guard #available(iOS 26, *) else {
+            let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: 44), inputViewStyle: .keyboard)
+            fill(bar)
+            return bar
+        }
+        // Floats above the keyboard, with the code going on behind it.
+        let bar = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 56)), effect = UIGlassEffect(style: .regular)
+        effect.isInteractive = true
+        let glass = UIVisualEffectView(effect: effect)
+        glass.cornerConfiguration = .capsule()
+        glass.clipsToBounds = true
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(glass)
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 8), glass.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -8),
+            glass.topAnchor.constraint(equalTo: bar.topAnchor, constant: 4), glass.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
+        ])
+        fill(glass.contentView)
+        return bar
+    }
+
+    private func fill(_ bar: UIView) {
         let scroll = UIScrollView(), row = UIStackView()
         scroll.showsHorizontalScrollIndicator = false
         row.spacing = 6
@@ -551,7 +614,6 @@ final class CodeTextView: UITextView, UITextViewDelegate {
         suggestions.alignment = .center
         fixed.setContentHuggingPriority(.required, for: .horizontal)
         fixed.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return bar
     }
 
     /// The part of a word in front of the cursor.

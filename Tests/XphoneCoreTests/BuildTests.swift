@@ -180,7 +180,7 @@ final class BuildTests: FolderTestCase {
         }
         XCTAssertEqual(compiler.clangCalls.compactMap(\.last).map { ($0 as NSString).lastPathComponent }, ["XphoneSupport.c"])
         let code = try XCTUnwrap(compiler.swiftTexts["XphoneAssets.swift"])
-        for part in [#"let dark: Set<String> = ["photo"]"#, #"case ImageResource(name: "photo", bundle: .main): self.init("photo""#, "static var accentColor: Color"] { XCTAssertTrue(code.contains(part), part) }
+        for part in [#"let special: Set<String> = ["photo"]"#, #"case ImageResource(name: "photo", bundle: .main): self.init("photo""#, "static var accentColor: Color"] { XCTAssertTrue(code.contains(part), part) }
         XCTAssertThrowsError(try Builder(compiler: compiler, layout: layout, draw: { _, _ in nil }).build(project, in: work))
     }
 

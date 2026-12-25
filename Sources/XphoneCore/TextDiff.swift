@@ -64,6 +64,57 @@ public struct TextDiff: Equatable, Sendable {
         if lines.last?.kind == .gap { lines.removeLast() }
     }
 
+    /// The change that a line belongs to: all the added and removed lines that follow each other.
+    public func change(of line: Line) -> [Line] {
+        guard let place = lines.firstIndex(of: line), [.added, .removed].contains(line.kind) else { return [] }
+        func isPart(_ line: Line) -> Bool { line.kind == .added || line.kind == .removed }
+        let start = lines[..<place].lastIndex { !isPart($0) }.map { $0 + 1 } ?? 0
+        let end = lines[place...].firstIndex { !isPart($0) } ?? lines.count
+        return Array(lines[start..<end])
+    }
+
+    /// The first line of each change.
+    public var changeStarts: Set<Int> {
+        var result: Set<Int> = [], isInside = false
+        for line in lines {
+            let isPart = line.kind == .added || line.kind == .removed
+            if isPart, !isInside { result.insert(line.id) }
+            isInside = isPart
+        }
+        return result
+    }
+
+    /// The new version of a text, with one change taken back.
+    static func undoing(_ change: [Line], from old: String, to new: String) -> String {
+        func split(_ text: String) -> [String] {
+            Array(text.utf8).split(separator: 10, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+        }
+        let gone = Set(change.compactMap(\.new)), back = change.filter { $0.kind == .removed }.map(\.text)
+        var a = split(old), b = split(new)
+        let oldEnds = a.last == "", newEnds = b.last == ""
+        if oldEnds { a.removeLast() }
+        if newEnds { b.removeLast() }
+        // Old lines go in front of the first line that stays after the change.
+        let shared = change.compactMap(\.old).max().map { $0 - 1 }
+        var result: [String] = [], isDone = false
+        let start = gone.min().map { $0 - 1 } ?? Self.place(after: shared ?? 0, change, a, b)
+        for index in 0...b.count {
+            if index == start, !isDone { result += back; isDone = true }
+            if index < b.count, !gone.contains(index + 1) { result.append(b[index]) }
+        }
+        let touchesEnd = start + gone.count >= b.count
+        guard !result.isEmpty else { return "" }
+        return result.joined(separator: "\n") + ((touchesEnd ? oldEnds : newEnds) ? "\n" : "")
+    }
+
+    /// Where lines that were only removed belong in the new text.
+    private static func place(after last: Int, _ change: [Line], _ a: [String], _ b: [String]) -> Int {
+        // Every line after the change is in both texts or changed itself, so counting from a full comparison is exact.
+        let all = TextDiff(from: a.joined(separator: "\n"), to: b.joined(separator: "\n"), around: max(a.count, b.count) + 1).lines
+        guard let index = all.firstIndex(where: { $0.old == last + 1 && $0.kind == .removed }) else { return b.count }
+        return all[(index + 1)...].first { $0.new != nil }?.new.map { $0 - 1 } ?? b.count
+    }
+
     /// For the terminal.
     public var text: String {
         if isOnlyInvisible { return "Only line ends or invisible characters changed.\n" }

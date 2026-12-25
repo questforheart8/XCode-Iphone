@@ -1,5 +1,7 @@
 import Foundation
+import PhotosUI
 import Security
+import SwiftUI
 import UIKit
 import XphoneCore
 
@@ -58,6 +60,33 @@ enum Live {
             context.cgContext.translateBy(x: -box.minX, y: -box.minY)
             context.cgContext.drawPDFPage(page)
         }
+    }
+
+    /// Any picture that a project can have, also those that UIKit can't read.
+    static func picture(_ file: URL) -> UIImage? {
+        switch file.pathExtension.lowercased() {
+        case "svg", "icon", "pdf": return (try? Builder.asPDF(file) { draw($0, file.pathExtension == "icon" ? 1 : 3) }).flatMap { $0 }.flatMap(UIImage.init(data:))
+        default: return UIImage(contentsOfFile: file.path)
+        }
+    }
+
+    /// A picture from Photos as a PNG file with some name.
+    @MainActor static func pngFile(from item: PhotosPickerItem?, named name: String) async -> URL? {
+        guard let data = try? await item?.loadTransferable(type: Data.self), let image = UIImage(data: data) else { return nil }
+        let format = UIGraphicsImageRendererFormat(), folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        format.scale = image.scale
+        // Drawing it turns it the right way up, which a PNG can't do by itself.
+        let png = UIGraphicsImageRenderer(size: image.size, format: format).pngData { _ in image.draw(in: CGRect(origin: .zero, size: image.size)) }
+        let file = folder.appendingPathComponent(name + ".png")
+        guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil, (try? png.write(to: file)) != nil else { return nil }
+        return file
+    }
+
+    /// Uses a file that another app or the Files app gave.
+    @discardableResult static func reading<T>(_ file: URL, _ work: (URL) throws -> T) rethrows -> T {
+        let isScoped = file.startAccessingSecurityScopedResource()
+        defer { if isScoped { file.stopAccessingSecurityScopedResource() } }
+        return try work(file)
     }
 
     /// A square picture without transparency, as app icons must be.

@@ -1,0 +1,19 @@
+{
+  "fill" : {
+    "linear-gradient" : [ "srgb:0.12000,0.44000,1.00000,1.00000", "srgb:0.23000,0.18000,0.74000,1.00000" ],
+    "orientation" : { "start" : { "x" : 0.5, "y" : 0 }, "stop" : { "x" : 0.5, "y" : 1 } }
+  },
+  "groups" : [
+    {
+      "layers" : [ { "glass" : true, "image-name" : "x.svg", "name" : "x" } ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    },
+    {
+      "layers" : [ { "glass" : true, "image-name" : "phone.svg", "name" : "phone" } ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : true, "value" : 0.5 }
+    }
+  ],
+  "supported-platforms" : { "squares" : [ "iOS" ] }
+}

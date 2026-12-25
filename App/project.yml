@@ -8,7 +8,8 @@ targets:
     platform: iOS
     sources:
       - Sources
-      - Assets.xcassets
+      # Made for Icon Composer, so that iOS gives it the glass look.
+      - AppIcon.icon
       - { path: Licenses.txt, buildPhase: resources }
       - { path: ../NOTICE.md, buildPhase: resources }
       # Swift's own headers and standard library module, made by scripts/prepare-proof.sh.
@@ -26,6 +27,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
+        # Builds go on in the background from iOS 26.
+        BGTaskSchedulerPermittedIdentifiers: [$(PRODUCT_BUNDLE_IDENTIFIER).work]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         # Shows the projects in the Files app.

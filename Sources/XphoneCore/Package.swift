@@ -62,6 +62,14 @@ struct PackagePins {
         let pins: [Pin]?, object: Old?
     }
     private var pins: [String: Pin.State] = [:]
+    /// The file that was read, or the one Xcode would make.
+    let file: URL
+
+    /// A package's exact version, as it goes into the file.
+    struct Lock: Equatable {
+        let identity: String, link: String, revision: String, version: String?, branch: String?
+        var requirement: PackageReference.Requirement { .revision(revision) }
+    }
 
     /// Reads the files that belong to a project file. The project's own comes before that of a workspace beside it.
     init(for project: URL) {
@@ -70,6 +78,7 @@ struct PackagePins {
             .filter { $0.pathExtension == "xcworkspace" }.sorted { $0.path < $1.path }
         let files = [project.appendingPathComponent("project.xcworkspace/" + shared)] + spaces.map { $0.appendingPathComponent(shared) }
             + [folder.appendingPathComponent("Package.resolved")]
+        self.file = files.first { FileManager.default.fileExists(atPath: $0.path) } ?? (project.pathExtension == "xcodeproj" ? files[0] : files.last!)
         for file in files {
             guard let data = try? Data(contentsOf: file), let found = try? JSONDecoder().decode(File.self, from: data) else { continue }
             for pin in found.pins ?? found.object?.pins ?? [] {
@@ -83,6 +92,24 @@ struct PackagePins {
         let link = link.lowercased().replacingOccurrences(of: "git@github.com:", with: "github.com/")
         let name = link.hasSuffix(".git") ? String(link.dropLast(4)) : link
         return name.split(separator: "/").suffix(2).joined(separator: "/")
+    }
+
+    /// Writes the versions in Xcode's form.
+    func write(_ locks: [Lock]) throws {
+        let list = locks.sorted { $0.identity < $1.identity }.map { lock -> [String: Any] in
+            var state = ["revision": lock.revision]
+            state["version"] = lock.version
+            state["branch"] = lock.branch
+            return ["identity": lock.identity, "kind": "remoteSourceControl", "location": lock.link, "state": state]
+        }
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["pins": list, "version": 2] as [String: Any], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            .write(to: file, options: .atomic)
+    }
+
+    func lock(_ identity: String, _ link: String, _ requirement: PackageReference.Requirement) -> Lock? {
+        guard let revision = pin(link, requirement)?.revision, let state = pins[Self.key(link)] else { return nil }
+        return Lock(identity: identity, link: link, revision: revision, version: state.version, branch: state.branch)
     }
 
     /// The locked commit of a package and what to call it, unless the project now asks for something else.
@@ -389,24 +416,39 @@ public struct PackageStore: Sendable {
         return try PackageManifest(String(contentsOf: file, encoding: .utf8), folder: url)
     }
 
-    /// Downloads what is missing, including the packages that packages need.
-    public func download(for project: URL, progress: @Sendable (String) -> Void = { _ in }) async throws {
-        guard let (file, xcode) = try Project.xcodeProject(in: project) else { return }
+    /// Downloads what is missing, including the packages that packages need, and locks their versions as Xcode does.
+    /// `newest` looks for newer versions instead of using the locked ones. Gives whether a version changed.
+    @discardableResult
+    public func download(for project: URL, newest: Bool = false, progress: @Sendable (String) -> Void = { _ in }) async throws -> Bool {
+        guard let (file, xcode) = try Project.xcodeProject(in: project) else { return false }
         let pins = PackagePins(for: file)
-        var waiting = xcode.packages, seen: Set<String> = []
+        var waiting = xcode.packages, seen: Set<String> = [], locks: [PackagePins.Lock] = [], hasNew = false
         while !waiting.isEmpty {
             let package = waiting.removeFirst()
             guard seen.insert(package.identity).inserted else { continue }
             let target = location(of: package)
             if case .link(let link, let wanted) = package.location {
-                let pin = pins.pin(link, wanted), requirement = pin.map { .revision($0.revision) } ?? wanted
-                if !isCurrent(target, link, requirement) {
-                    progress("Downloading \(package.identity)" + (pin.map { " \($0.name), the version the project locked" } ?? ""))
-                    try await fetch(package.identity, link, requirement, to: target)
+                let known = newest ? nil : pins.lock(package.identity, link, wanted)
+                if known == nil { progress("Looking for the version of \(package.identity)") }
+                let lock = try await known.orElse { try await resolve(package.identity, link, wanted) }
+                if known == nil, lock != pins.lock(package.identity, link, wanted) { hasNew = true }
+                locks.append(lock)
+                if !isCurrent(target, link, lock.requirement) {
+                    progress("Downloading \(package.identity) \(lock.version ?? lock.branch ?? String(lock.revision.prefix(7)))"
+                        + (known == nil ? "" : ", the version the project locked"))
+                    try await fetch(package.identity, link, lock.requirement, to: target)
                 }
             }
             waiting += try manifest(at: target).packages
         }
+        if hasNew { try pins.write(locks) }
+        return hasNew
+    }
+
+    /// Whether the project uses packages from GitHub.
+    public static func hasPackages(_ project: URL) -> Bool {
+        let packages = (try? Project.xcodeProject(in: project))??.project.packages ?? []
+        return packages.contains { if case .link = $0.location { return true } else { return false } }
     }
 
     private func note(_ link: String, _ requirement: PackageReference.Requirement) -> String { "\(link)\n\(requirement)" }
@@ -415,38 +457,52 @@ public struct PackageStore: Sendable {
         (try? String(contentsOf: noteFile(target), encoding: .utf8)) == note(link, requirement)
     }
 
-    private func fetch(_ identity: String, _ link: String, _ requirement: PackageReference.Requirement, to target: URL) async throws {
+    /// Gets something about a package's repository from GitHub.
+    private func get(_ path: String, _ identity: String, _ link: String) async throws -> Data {
         guard let (owner, repo) = try? GitHubSync.parse(link.replacingOccurrences(of: "git@github.com:", with: "github.com/")), let http else {
             throw PackageError.notOnGitHub(link)
         }
-        func get(_ path: String) async throws -> Data {
-            var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(owner)/\(repo)/\(path)")!)
-            request.setValue("Xphone", forHTTPHeaderField: "User-Agent")
-            if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-            let (data, response) = try await http(request)
-            guard response.statusCode == 200 else { throw GitHubSync.SyncError.service(response.statusCode, "downloading \(identity)") }
-            return data
+        guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/\(path)") else { throw PackageError.noVersion(identity) }
+        var request = URLRequest(url: url)
+        request.setValue("Xphone", forHTTPHeaderField: "User-Agent")
+        if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let (data, response) = try await http(request)
+        guard response.statusCode == 200 else { throw GitHubSync.SyncError.service(response.statusCode, "downloading \(identity)") }
+        return data
+    }
+
+    /// Finds the exact commit that a project's wish means now.
+    private func resolve(_ identity: String, _ link: String, _ requirement: PackageReference.Requirement) async throws -> PackagePins.Lock {
+        struct Commit: Decodable { let sha: String }
+        func commit(_ name: String) async throws -> String {
+            guard let escaped = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { throw PackageError.noVersion(identity) }
+            let data = try await get("commits/\(escaped)", identity, link)
+            return try JSONDecoder().decode(Commit.self, from: data).sha
         }
-        let version: String
         switch requirement {
-        case .branch(let name), .revision(let name): version = name
+        case .revision(let name): return .init(identity: identity, link: link, revision: try await commit(name), version: nil, branch: nil)
+        case .branch(let name): return .init(identity: identity, link: link, revision: try await commit(name), version: nil, branch: name)
         default:
-            struct Tag: Decodable { let name: String }
-            var tags: [String] = []
+            struct Tag: Decodable { let name: String, commit: Commit }
+            var tags: [Tag] = []
             for page in 1...10 {
-                let next = try JSONDecoder().decode([Tag].self, from: await get("tags?per_page=100&page=\(page)"))
-                tags += next.map(\.name)
+                let next = try JSONDecoder().decode([Tag].self, from: await get("tags?per_page=100&page=\(page)", identity, link))
+                tags += next
                 if next.count < 100 { break }
             }
-            guard let best = requirement.newest(of: tags) else { throw PackageError.noVersion(identity) }
-            version = best
+            guard let best = requirement.newest(of: tags.map(\.name)), let tag = tags.first(where: { $0.name == best }),
+                  let number = PackageReference.Version(best) else { throw PackageError.noVersion(identity) }
+            return .init(identity: identity, link: link, revision: tag.commit.sha, version: "\(number.major).\(number.minor).\(number.patch)", branch: nil)
         }
-        guard let escaped = version.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { throw PackageError.noVersion(identity) }
+    }
+
+    private func fetch(_ identity: String, _ link: String, _ requirement: PackageReference.Requirement, to target: URL) async throws {
+        guard case .revision(let commit) = requirement else { throw PackageError.noVersion(identity) }
         let fm = FileManager.default, staging = folder.appendingPathComponent(".new-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: staging) }
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         let archive = staging.appendingPathComponent("package.zip")
-        try await get("zipball/\(escaped)").write(to: archive)
+        try await get("zipball/\(commit)", identity, link).write(to: archive)
         let unpacked = try Unzip.unpack(archive, to: staging.appendingPathComponent("files"))
         try Data(note(link, requirement).utf8).write(to: noteFile(unpacked))
         if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
@@ -496,5 +552,12 @@ public struct PackageStore: Sendable {
         }
         for product in products { try add(product: product, from: nil) }
         return result
+    }
+}
+
+private extension Optional {
+    func orElse(_ other: () async throws -> Wrapped) async throws -> Wrapped {
+        if let self { return self }
+        return try await other()
     }
 }

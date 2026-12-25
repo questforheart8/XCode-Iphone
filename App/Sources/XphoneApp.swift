@@ -4,12 +4,15 @@ import XphoneCore
 
 @main
 struct XphoneApp: App {
-    @StateObject private var app = AppModel()
+    @StateObject private var app = AppModel.shared
+
+    init() { BackgroundWork.shared.register() }
 
     var body: some Scene {
         WindowGroup {
-            NavigationStack(path: $app.path) {
-                ProjectsView().navigationDestination(for: URL.self) { ProjectView(workspace: app.workspace(for: $0)) }
+            Group {
+                // A project has its own tabs, so it takes the place of the list.
+                if let folder = app.current { ProjectView(workspace: app.workspace(for: folder)).id(folder) } else { NavigationStack { ProjectsView() } }
             }
             .environmentObject(app)
             .onOpenURL { app.receive($0) }
@@ -48,6 +51,9 @@ struct ProjectsView: View {
     @State private var showsSettings = false
     @State private var isImporting = false
     @State private var doomed: URL?
+    @State private var search = ""
+
+    private var found: [URL] { search.isEmpty ? app.projects : app.projects.filter { $0.lastPathComponent.localizedCaseInsensitiveContains(search) } }
 
     var body: some View {
         List {
@@ -59,10 +65,11 @@ struct ProjectsView: View {
                     }
                 }
             }
-            Section("Projects") {
-                if app.projects.isEmpty { Text("Make a project, or get one from GitHub.").foregroundStyle(.secondary) }
-                ForEach(app.projects, id: \.self) { folder in
-                    NavigationLink(value: folder) { Label(folder.lastPathComponent, systemImage: "folder") }
+            Section {
+                if app.projects.isEmpty { Text("Make a project, or get one from GitHub, with the plus button.").foregroundStyle(.secondary) }
+                else if found.isEmpty { Text("Nothing found.").foregroundStyle(.secondary) }
+                ForEach(found, id: \.self) { folder in
+                    Button { app.current = folder } label: { ProjectRow(folder: folder, repository: app.gitHub(at: folder).repository) }
                         .swipeActions { Button("Delete") { doomed = folder }.tint(.red) }
                 }
             }
@@ -76,14 +83,9 @@ struct ProjectsView: View {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button { showsSettings = true } label: { Label("Settings", systemImage: "gearshape") }
             }
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    Button { showsNew = true } label: { Label("New project", systemImage: "plus") }
-                    Button { showsClone = true } label: { Label("Get from GitHub", systemImage: "arrow.down.circle") }
-                    Button { isImporting = true } label: { Label("Import a folder or zip", systemImage: "square.and.arrow.down") }
-                } label: { Label("Add", systemImage: "plus") }
-            }
         }
+        .searchable(text: $search, prompt: "Search projects")
+        .modifier(AddBar { add })
         .sheet(isPresented: $showsNew) { NewProjectView().environmentObject(app) }
         .sheet(isPresented: $showsClone) { CloneView().environmentObject(app) }
         .sheet(isPresented: $showsSettings) { SettingsView().environmentObject(app) }
@@ -95,6 +97,46 @@ struct ProjectsView: View {
             Button("Delete from this iPhone", role: .destructive) { app.delete(folder) }
         } message: { _ in
             Text("Changes that aren't on GitHub are lost.")
+        }
+    }
+
+    private var add: some View {
+        Menu {
+            Button { showsNew = true } label: { Label("New project", systemImage: "plus") }
+            Button { showsClone = true } label: { Label("Get from GitHub", systemImage: "arrow.down.circle") }
+            Button { isImporting = true } label: { Label("Import a folder or zip", systemImage: "square.and.arrow.down") }
+        } label: { Label("Add", systemImage: "plus") }
+    }
+}
+
+/// Search and Add side by side at the bottom, where a thumb reaches them. Before iOS 26, Add is at the top.
+private struct AddBar<Add: View>: ViewModifier {
+    @ViewBuilder let add: () -> Add
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content.toolbar {
+                DefaultToolbarItem(kind: .search, placement: .bottomBar)
+                ToolbarSpacer(.fixed, placement: .bottomBar)
+                ToolbarItem(placement: .bottomBar) { add() }
+            }
+        } else {
+            content.toolbar { ToolbarItem(placement: .navigationBarTrailing) { add() } }
+        }
+    }
+}
+
+private struct ProjectRow: View {
+    let folder: URL, repository: String?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ProjectTile(name: folder.lastPathComponent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(folder.lastPathComponent).foregroundStyle(Color.primary)
+                Text(repository ?? "Only on this iPhone").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            Image(systemName: "chevron.forward").font(.footnote).foregroundStyle(.secondary).accessibilityHidden(true)
         }
     }
 }
@@ -137,7 +179,7 @@ struct NewProjectView: View {
             if let dot = id.lastIndex(of: ".") { prefix = String(id[..<dot]) }
             app.reload()
             dismiss()
-            app.path = [folder]
+            app.current = folder
         } catch {
             problem = error.localizedDescription
         }
@@ -185,7 +227,7 @@ struct CloneView: View {
             do {
                 let folder = try await app.clone(name)
                 dismiss()
-                app.path = [folder]
+                app.current = folder
             } catch {
                 problem = error.localizedDescription
             }

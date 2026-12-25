@@ -85,9 +85,9 @@ struct GitHubView: View {
                         Button(item.name) { run("Merging") { _ = try await sync.merge(item.name) } }
                     }
                 }
-                NavigationLink("History") { HistoryView(workspace: workspace) }
                 if let link = pullRequestPage { Link("Open a pull request", destination: link) }
             }
+            NavigationLink("History") { HistoryView(workspace: workspace) }
         }
         Section {
             Button { pull(.ask) } label: { Label(hasNews ? "Get the new code" : "Get code", systemImage: "arrow.down.circle") }
@@ -176,6 +176,9 @@ struct ChangeView: View {
     @State private var note: String?
     @State private var isLoading = true
     @State private var isAsking = false
+    /// The first line of each change, which gets a button.
+    @State private var starts: Set<Int> = []
+    @State private var chosen: TextDiff.Line?
 
     var body: some View {
         ScrollView {
@@ -184,7 +187,15 @@ struct ChangeView: View {
                 if let note { Text(note).foregroundStyle(.secondary).padding(.horizontal) }
                 if let difference {
                     Text("\(difference.added) added, \(difference.removed) removed").font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
-                    LazyVStack(alignment: .leading, spacing: 0) { ForEach(difference.lines) { line($0) } }
+                    LazyVStack(alignment: .leading, spacing: 0) { 
+                        ForEach(difference.lines) { item in
+                            if starts.contains(item.id) {
+                                Button { chosen = item } label: { Label("Undo this change", systemImage: "arrow.uturn.backward").font(.caption) }
+                                    .glassButton().padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 4)
+                            }
+                            line(item)
+                        }
+                    }
                 }
             }
             .padding(.vertical, 8)
@@ -192,12 +203,32 @@ struct ChangeView: View {
         .navigationTitle((path as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) { Button("Undo", role: .destructive) { isAsking = true }.disabled(isLoading) }
+            ToolbarItem(placement: .primaryAction) { Button("Undo all", role: .destructive) { isAsking = true }.disabled(isLoading) }
         }
         .confirmationDialog(isNew ? "Delete this new file?" : "Undo your changes to this file?", isPresented: $isAsking, titleVisibility: .visible) {
             Button(isNew ? "Delete the file" : "Undo the changes", role: .destructive, action: undo)
         } message: { Text(isNew ? "It isn't on GitHub, so it can't be brought back." : "The file goes back to how it was when you last got or sent code. Your changes to it are lost.") }
+        .confirmationDialog("Undo this change?", isPresented: .init(get: { chosen != nil }, set: { if !$0 { chosen = nil } }), titleVisibility: .visible, presenting: chosen) { line in
+            Button("Undo it", role: .destructive) { undo(line) }
+        } message: { _ in Text("These lines go back to how they were when you last got or sent code. Your other changes stay.") }
         .task { await load() }
+    }
+
+    private func undo(_ line: TextDiff.Line) {
+        guard let difference else { return }
+        isLoading = true
+        Task {
+            do {
+                try await workspace.sync.undo(difference.change(of: line), in: path, shown: difference)
+                NotificationCenter.default.post(name: EditorDocument.reloadAll, object: nil)
+                await load()
+                // Without changes the file is no longer in the list.
+                if (try? workspace.sync.status())?.changed.contains(path) == false { dismiss() }
+            } catch {
+                await load()
+                note = error.localizedDescription
+            }
+        }
     }
 
     private func line(_ line: TextDiff.Line) -> some View {
@@ -220,6 +251,9 @@ struct ChangeView: View {
         NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
         do {
             difference = try await workspace.sync.changedLines(path)
+            // A new or deleted file can only come back or go as a whole.
+            let isThere = FileManager.default.fileExists(atPath: workspace.scope.root.appendingPathComponent(path).path)
+            starts = isNew || !isThere || difference?.isOnlyInvisible == true ? [] : difference?.changeStarts ?? []
             note = difference == nil ? "This file isn't text, so its changes can't be shown." : difference?.isOnlyInvisible == true ? "Only line ends or invisible characters changed." : nil
         } catch { note = error.localizedDescription }
         isLoading = false

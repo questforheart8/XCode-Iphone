@@ -72,30 +72,37 @@ struct TerminalView: View {
     @FocusState private var isTyping: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { reader in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(model.lines) { line in
-                            Text(line.text.isEmpty ? " " : line.text).foregroundColor(line.isCommand ? .accentColor : .primary)
-                                .frame(maxWidth: .infinity, alignment: .leading).id(line.id)
-                        }
+        ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(model.lines) { line in
+                        Text(line.text.isEmpty ? " " : line.text).foregroundColor(line.isCommand ? .accentColor : .primary)
+                            .frame(maxWidth: .infinity, alignment: .leading).id(line.id)
                     }
-                    .font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(8)
                 }
-                .onChange(of: model.lines.last?.id) { id in if let id { reader.scrollTo(id, anchor: .bottom) } }
+                .font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(8)
             }
-            .onTapGesture { isTyping = true }
-            Divider()
-            HStack(spacing: 8) {
-                Text((model.prompt as NSString).lastPathComponent + " $").foregroundStyle(.secondary).lineLimit(1)
-                TextField("command", text: $command).focused($isTyping).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .keyboardType(.asciiCapable).submitLabel(.go).onSubmit(run)
-                Button { if let old = model.previous() { command = old } } label: { Image(systemName: "chevron.up") }
-                Button { command = model.next() } label: { Image(systemName: "chevron.down") }
-                if model.isRunning { Button(role: .destructive, action: model.stop) { Image(systemName: "stop.fill") } }
+            .onChange(of: model.lines.last?.id) { id in if let id { reader.scrollTo(id, anchor: .bottom) } }
+        }
+        .onTapGesture { isTyping = true }
+        .bottomBar {
+            GlassGroup {
+                HStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text((model.prompt as NSString).lastPathComponent + " $").foregroundStyle(.secondary).lineLimit(1)
+                        TextField("command", text: $command).focused($isTyping).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .keyboardType(.asciiCapable).submitLabel(.go).onSubmit(run)
+                        Button { if let old = model.previous() { command = old } } label: { Image(systemName: "chevron.up") }.accessibilityLabel("Earlier command")
+                        Button { command = model.next() } label: { Image(systemName: "chevron.down") }.accessibilityLabel("Later command")
+                    }
+                    .padding(.horizontal, 14).frame(height: 44).floating(in: Capsule(), isInteractive: true)
+                    if model.isRunning {
+                        Button(role: .destructive, action: model.stop) { Image(systemName: "stop.fill").frame(width: 44, height: 44) }
+                            .floating(in: Circle(), isInteractive: true).accessibilityLabel("Stop")
+                    }
+                }
             }
-            .font(.system(size: 13, design: .monospaced)).padding(8).background(.bar)
+            .font(.system(size: 13, design: .monospaced)).padding(.horizontal).padding(.vertical, 8)
         }
         .navigationTitle("Terminal")
         .task { if let folder { await model.enter(folder) } }

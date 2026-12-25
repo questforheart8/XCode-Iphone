@@ -2,7 +2,7 @@ import Foundation
 
 /// Copies the pictures out of an asset catalog. Apple's compiler for catalogs doesn't run on iPhone, but iOS also
 /// finds pictures that are plain files in the app, under the same names.
-struct AssetCatalog {
+public struct AssetCatalog {
     /// Pictures, with the file names that iOS looks for.
     private(set) var images: [Project.Resource] = []
     /// Pictures of a kind that iOS can't find by name, which the build turns into PNGs.
@@ -14,11 +14,21 @@ struct AssetCatalog {
     private(set) var imageNames: [String] = []
     private(set) var colors: [String: Color] = [:]
     private(set) var skipped: [String] = []
+    /// Pictures that only give a shape, which iOS fills with the current colour.
+    private(set) var templateNames: [String] = []
+    /// Why some SVGs can't be drawn.
+    private(set) var problems: [String] = []
 
     /// Red, green, blue and opacity from 0 to 1. Wide colours use the Display P3 range.
-    struct Color: Equatable, Sendable {
-        struct Shade: Equatable, Sendable { var red, green, blue, alpha: Double; var isWide = false }
-        var light: Shade, dark: Shade?
+    public struct Color: Equatable, Sendable {
+        public struct Shade: Equatable, Sendable {
+            public var red, green, blue, alpha: Double, isWide = false
+            public init(red: Double, green: Double, blue: Double, alpha: Double, isWide: Bool = false) {
+                (self.red, self.green, self.blue, self.alpha, self.isWide) = (red, green, blue, alpha, isWide)
+            }
+        }
+        public var light: Shade, dark: Shade?
+        public init(light: Shade, dark: Shade? = nil) { (self.light, self.dark) = (light, dark) }
     }
 
     private struct ColorContents: Decodable {
@@ -38,7 +48,11 @@ struct AssetCatalog {
             let filename: String?, scale: String?, size: String?, idiom: String?
             let appearances: [[String: String]]?
         }
-        let images: [Item]?
+        struct Properties: Decodable {
+            let intent: String?
+            enum CodingKeys: String, CodingKey { case intent = "template-rendering-intent" }
+        }
+        let images: [Item]?, properties: Properties?
     }
 
     init(_ catalog: URL) throws { try scan(catalog) }
@@ -67,8 +81,13 @@ struct AssetCatalog {
 
     private mutating func addImages(_ folder: URL, _ name: String) {
         let items = Self.items(folder).filter { ["universal", "iphone", nil].contains($0.idiom) }
-        guard add(items.filter { $0.appearances == nil }, folder, name) else { return skipped.append(folder.lastPathComponent) }
+        let before = problems.count
+        guard add(items.filter { $0.appearances == nil }, folder, name) else {
+            if problems.count == before { skipped.append(folder.lastPathComponent) }
+            return
+        }
         imageNames.append(name)
+        if Self.contents(folder)?.properties?.intent == "template" { templateNames.append(name) }
         let dark = items.filter { $0.appearances?.count == 1 && $0.appearances?[0]["value"] == "dark" }
         if add(dark, folder, name + AppSupport.darkMark) { darkNames.append(name) }
     }
@@ -86,7 +105,13 @@ struct AssetCatalog {
                 guard !images.contains(where: { $0.path == path }) else { continue }
                 images.append(Project.Resource(source: source, path: path))
             case "heic", "webp": drawings.append(.init(source: source, path: path, scale: nil))
-            case "pdf":
+            case "pdf", "svg":
+                if source.pathExtension.lowercased() == "svg" {
+                    do { _ = try SVG(Data(contentsOf: source)).pdf() } catch {
+                        problems.append("\(folder.lastPathComponent) was left out: \(error.localizedDescription).")
+                        continue
+                    }
+                }
                 // Drawings without a fixed size are made in the sizes that iPhones and iPads use.
                 let scales = item.scale.flatMap { Int($0.dropLast()) }.map { [$0] } ?? [2, 3]
                 drawings += scales.map { .init(source: source, path: name + ($0 == 1 ? "" : "@\($0)x") + ".png", scale: $0) }
@@ -97,7 +122,7 @@ struct AssetCatalog {
         return added
     }
 
-    private static func color(_ folder: URL) -> Color? {
+    static func color(_ folder: URL) -> Color? {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("Contents.json")),
               let items = (try? JSONDecoder().decode(ColorContents.self, from: data))?.colors else { return nil }
         func shade(_ item: ColorContents.Item) -> Color.Shade? {
@@ -119,10 +144,12 @@ struct AssetCatalog {
         return Color(light: light, dark: dark.flatMap(shade))
     }
 
+    private static func contents(_ folder: URL) -> Contents? {
+        (try? Data(contentsOf: folder.appendingPathComponent("Contents.json"))).flatMap { try? JSONDecoder().decode(Contents.self, from: $0) }
+    }
+
     private static func items(_ folder: URL) -> [Contents.Item] {
-        let data = (try? Data(contentsOf: folder.appendingPathComponent("Contents.json"))) ?? Data()
-        let items = (try? JSONDecoder().decode(Contents.self, from: data))?.images ?? []
-        return items.filter { item in
+        (contents(folder)?.images ?? []).filter { item in
             item.filename.map { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) } ?? false
         }
     }

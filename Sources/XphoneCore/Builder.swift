@@ -129,7 +129,7 @@ public struct Builder {
             nativeFiles.append(file)
         }
         if project.kind != .library,
-           let support = AppSupport.source(darkPictures: !project.darkImages.isEmpty, accent: project.kind == .app ? project.colors[project.accentColor] : nil) {
+           let support = AppSupport.source(darkPictures: !project.darkImages.isEmpty, templates: project.templateImages, accent: project.kind == .app ? project.colors[project.accentColor] : nil) {
             let file = objects.appendingPathComponent("XphoneSupport.c")
             try Data(support.utf8).write(to: file)
             nativeFiles.append(file)
@@ -162,7 +162,7 @@ public struct Builder {
             return copy
         }
         var extra = project.dataModels.compactMap { model in model.swiftSource().map { (model.name + "+Generated.swift", $0) } }
-        if let symbols = AssetSymbols.source(images: project.imageNames, dark: project.kind == .library ? [] : project.darkImages, accent: project.accentColor, colors: project.colors, usedIn: texts,
+        if let symbols = AssetSymbols.source(images: project.imageNames, special: project.kind == .library ? [] : Array(Set(project.darkImages + project.templateImages)).sorted(), accent: project.accentColor, colors: project.colors, usedIn: texts,
                                              hasImageResource: (Double(project.deploymentTarget.split(separator: ".").first ?? "") ?? 0) >= 17) {
             extra.append(("XphoneAssets.swift", symbols))
         }
@@ -223,17 +223,39 @@ public struct Builder {
         }
         for drawing in project.drawings {
             guard let draw else { continue }
-            guard let data = draw(drawing.source, drawing.scale) else { throw BuildError.unreadablePicture(drawing.source.lastPathComponent) }
+            guard let data = try Self.asPDF(drawing.source, { draw($0, drawing.scale) }) else { throw BuildError.unreadablePicture(drawing.source.lastPathComponent) }
             try data.write(to: place(drawing.path))
         }
         for (path, data) in project.generated { try data.write(to: place(path)) }
         #if canImport(CoreData)
         for model in project.dataModels { try model.write(to: app, moduleName: project.moduleName) }
         #endif
-        guard project.kind == .app, let icon = project.icon else { return }
+        guard project.kind == .app, var icon = project.icon else { return }
+        let flat = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).png")
+        defer { try? fm.removeItem(at: flat) }
+        if ["icon", "svg", "pdf"].contains(icon.pathExtension) {
+            guard let draw else { return }
+            guard let data = try Self.asPDF(icon, { draw($0, 1) }) else { throw BuildError.unreadablePicture(icon.lastPathComponent) }
+            try data.write(to: flat)
+            icon = flat
+        }
         for (name, size) in InfoPlist.iconFiles {
             try (resizeIcon?(icon, size) ?? Data(contentsOf: icon)).write(to: place(name))
         }
+    }
+
+    /// Hands a PDF of an SVG or an Icon Composer icon to `use`, and any other file as it is.
+    public static func asPDF<T>(_ file: URL, _ use: (URL) -> T) throws -> T {
+        let data: Data
+        switch file.pathExtension.lowercased() {
+        case "svg": data = try SVG(Data(contentsOf: file)).pdf()
+        case "icon": data = try IconComposer(file).pdf()
+        default: return use(file)
+        }
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try data.write(to: copy)
+        return use(copy)
     }
 
     private func usesCxx(_ project: Project) -> Bool {

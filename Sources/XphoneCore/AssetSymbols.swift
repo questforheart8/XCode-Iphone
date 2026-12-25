@@ -3,7 +3,7 @@ import Foundation
 /// Writes the Swift code that Xcode would make for an asset catalog, such as `Image(.photo)` and `Color(.brand)`.
 /// Colours live in this code too, because Apple's catalog format can't be written on iPhone.
 enum AssetSymbols {
-    static func source(images: [String], dark: [String] = [], accent: String? = nil, colors: [String: AssetCatalog.Color], usedIn sources: [String], hasImageResource: Bool) -> String? {
+    static func source(images: [String], special: [String] = [], accent: String? = nil, colors: [String: AssetCatalog.Color], usedIn sources: [String], hasImageResource: Bool) -> String? {
         let text = sources.joined(separator: "\n")
         // A name that the project already declares itself would clash.
         func isUsed(_ symbol: String) -> Bool {
@@ -18,15 +18,15 @@ enum AssetSymbols {
                 "    static let \(symbol) = ImageResource(name: \(quoted(name)), bundle: .main)\n"
             }.joined() + "}\n")
         }
-        if !dark.isEmpty {
-            // SwiftUI looks for pictures itself, so it must be sent to UIKit for those that have a dark version.
+        if !special.isEmpty {
+            // SwiftUI looks for pictures itself, so it must be sent to UIKit for those with a dark version or only a shape.
             parts.append("""
             import SwiftUI
             import UIKit
             extension Image {
                 nonisolated init(_ name: String, bundle: Bundle? = nil) {
-                    let dark: Set<String> = [\(dark.map(quoted).joined(separator: ", "))]
-                    if bundle == nil || bundle == .main, dark.contains(name), let both = UIImage(named: name) {
+                    let special: Set<String> = [\(special.map(quoted).joined(separator: ", "))]
+                    if bundle == nil || bundle == .main, special.contains(name), let both = UIImage(named: name) {
                         self.init(uiImage: both)
                     } else {
                         self.init(name, bundle: bundle, label: Text(name))

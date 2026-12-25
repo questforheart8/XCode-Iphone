@@ -5,6 +5,8 @@ import XphoneCore
 /// What the whole app shares: the projects, the SDK, the GitHub token, and things to show on top of any screen.
 @MainActor
 final class AppModel: ObservableObject {
+    static let shared = AppModel()
+
     struct Notice: Identifiable { let id = UUID(), title: String, text: String }
     struct Export: Identifiable { let id = UUID(), file: URL }
     struct Work { var text: String, part: Double? }
@@ -19,9 +21,8 @@ final class AppModel: ObservableObject {
     @Published var notice: Notice?
     @Published var sharing: Export?
     @Published var report: ReportRequest?
-    /// The open project. An editor or a folder on top of it doesn't count as leaving it.
-    @Published var path: [URL] = [] {
-        didSet { if path.isEmpty { workspaces.values.forEach { $0.stopFollowing() } } }
+    @Published var current: URL? {
+        didSet { if current == nil { workspaces.values.forEach { $0.stopFollowing() } } }
     }
 
     private(set) var token: String?
@@ -53,7 +54,18 @@ final class AppModel: ObservableObject {
 
     func reload() {
         let scope = FileScope(Self.projectsFolder)
-        projects = ((try? scope.children(of: scope.root)) ?? []).filter { scope.isFolder($0) }
+        let new = ((try? scope.children(of: scope.root)) ?? []).filter { scope.isFolder($0) }
+        guard new != projects else { return }
+        projects = new
+        XphoneShortcuts.updateAppShortcutParameters()
+    }
+
+    /// For Siri and the Shortcuts app.
+    func openAndBuild(_ name: String) throws {
+        reload()
+        guard let folder = projects.first(where: { $0.lastPathComponent == name }) else { throw FileScope.ScopeError.missing(name) }
+        current = folder
+        workspace(for: folder).startBuild()
     }
 
     func workspace(for folder: URL) -> Workspace {
@@ -136,10 +148,13 @@ final class AppModel: ObservableObject {
         self.stop = stop
         sdkWork = Work(text: "Copying the iOS SDK", part: 0)
         Task {
-            await awake {
+            await awake("Adding the iOS SDK", stop: { stop.set() }) {
                 do {
                     try await CompilerService.shared.importXcode(file, stop: stop) { part in
-                        Task { @MainActor in if self.sdkWork?.part != nil { self.sdkWork?.part = part } }
+                        Task { @MainActor in
+                            if self.sdkWork?.part != nil { self.sdkWork?.part = part }
+                            BackgroundWork.shared.note("Copying", part: part)
+                        }
                     }
                 } catch {
                     self.show(error, title: "The SDK wasn't imported")
@@ -154,10 +169,13 @@ final class AppModel: ObservableObject {
         guard sdkWork == nil else { return }
         sdkWork = Work(text: "Preparing", part: nil)
         Task {
-            await awake {
+            await awake("Preparing the iOS SDK") {
                 do {
                     try await CompilerService.shared.prepare { step in
-                        Task { @MainActor in if self.sdkWork != nil { self.sdkWork?.text = step } }
+                        Task { @MainActor in
+                            if self.sdkWork != nil { self.sdkWork?.text = step }
+                            BackgroundWork.shared.note(step)
+                        }
                     }
                 } catch {
                     self.show(error, title: "The SDK couldn't be prepared")
@@ -182,8 +200,9 @@ final class AppModel: ObservableObject {
         sdk = CompilerService.shared.store.status
     }
 
-    /// Keeps the screen on during long work, and asks iOS for a little extra time if the person leaves the app.
-    func awake<T>(_ work: () async throws -> T) async rethrows -> T {
+    /// Keeps the screen on during long work, and lets it go on if the person leaves the app. Before iOS 26, that is only for
+    /// about half a minute.
+    func awake<T>(_ title: String, stop: (() -> Void)? = nil, _ work: () async throws -> T) async rethrows -> T {
         UIApplication.shared.isIdleTimerDisabled = true
         var task = UIBackgroundTaskIdentifier.invalid
         task = UIApplication.shared.beginBackgroundTask {
@@ -194,7 +213,7 @@ final class AppModel: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = false
             if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
         }
-        return try await work()
+        return try await BackgroundWork.shared.run(title, stop: stop, work)
     }
 
     // MARK: Files from other apps

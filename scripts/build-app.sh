@@ -9,7 +9,7 @@ xcodegen generate --spec App/project.yml --project App
 xcodebuild -project App/Xphone.xcodeproj -scheme Xphone -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO build
 APP=.build/xcode/Build/Products/Release-iphoneos/Xphone.app
-for part in Xphone Frameworks/libXToolCompilerEngine.dylib swift/shims/module.modulemap swift/clang/include/stddef.h \
+for part in Xphone Assets.car Frameworks/libXToolCompilerEngine.dylib swift/shims/module.modulemap swift/clang/include/stddef.h \
   swift/iphoneos/Swift.swiftmodule/arm64-apple-ios.swiftmodule Licenses.txt NOTICE.md; do
   [ -f "$APP/$part" ] || { echo "error: the app lacks $part" >&2; exit 1; }
 done

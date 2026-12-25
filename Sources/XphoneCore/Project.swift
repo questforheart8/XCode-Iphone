@@ -47,6 +47,7 @@ public struct Project: Equatable, Sendable {
     /// Pictures and colours by name, for the code that Xphone writes to reach them.
     var imageNames: [String] = []
     var darkImages: [String] = []
+    var templateImages: [String] = []
     var drawings: [Drawing] = []
     var accentColor = "AccentColor"
     var colors: [String: AssetCatalog.Color] = [:]
@@ -90,7 +91,7 @@ public struct Project: Equatable, Sendable {
     /// Files that need Apple tools that don't run on iPhone, and have no replacement yet.
     private static let needsAppleTool = [
         "storyboard": "storyboards", "xib": "xib files", "xcmappingmodel": "Core Data mapping models", "metal": "Metal shaders",
-        "intentdefinition": "intent definitions", "mlmodel": "Core ML models", "mlpackage": "Core ML models", "s": "assembly files", "icon": "Icon Composer icons",
+        "intentdefinition": "intent definitions", "mlmodel": "Core ML models", "mlpackage": "Core ML models", "s": "assembly files",
     ]
     private static let notResources: Set<String> = [
         "h", "hpp", "md", "entitlements", "modulemap", "xcconfig", "resolved", "yml", "pch", "xctestplan", "docc",
@@ -372,15 +373,23 @@ public struct Project: Equatable, Sendable {
         }
         if let kind = Self.needsAppleTool[ext] {
             warnings.append("\(path) was left out: \(kind) can't be compiled on iPhone yet.")
+        } else if ext == "icon" {
+            guard icon?.pathExtension != "icon" else { return }
+            do {
+                _ = try IconComposer(file).pdf()
+                icon = file
+            } catch { warnings.append("\(path) was left out: \(error.localizedDescription).") }
         } else if ext == "xcassets" {
             let catalog = try AssetCatalog(file)
             icon = icon ?? catalog.icon
             catalog.images.forEach { add($0.source, as: $0.path, from: path) }
             drawings += catalog.drawings
             darkImages += catalog.darkNames
+            templateImages += catalog.templateNames
+            warnings += catalog.problems.map { "\(path)/\($0)" }
             imageNames += catalog.imageNames
             colors.merge(catalog.colors) { first, _ in first }
-            warnings += catalog.skipped.map { "\(path)/\($0) was left out: it has no picture that Xphone can use, such as PNG, JPEG or PDF." }
+            warnings += catalog.skipped.map { "\(path)/\($0) was left out: it has no picture that Xphone can use, such as PNG, JPEG, PDF or SVG." }
         } else if ext == "xcdatamodeld" {
             dataModels.append(try DataModel(file))
         } else if ext == "xcstrings" {
