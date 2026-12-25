@@ -10,10 +10,30 @@ extension View {
         if #available(iOS 26, *) { glassEffect(.regular.interactive(isInteractive), in: shape) } else { background(.regularMaterial, in: shape) }
     }
 
+    /// A button that floats. Glass is only for what floats above a page: buttons in the page itself use `pageButton`.
     @ViewBuilder func glassButton(isMain: Bool = false) -> some View {
         if #available(iOS 26, *) {
             if isMain { buttonStyle(.glassProminent) } else { buttonStyle(.glass) }
         } else if isMain { buttonStyle(.borderedProminent) } else { buttonStyle(.bordered) }
+    }
+
+    @ViewBuilder func pageButton(isMain: Bool = false) -> some View {
+        if isMain { buttonStyle(.borderedProminent) } else { buttonStyle(.bordered) }
+    }
+
+    /// Lets pieces of glass in one `GlassGroup` flow into each other when they come and go.
+    @ViewBuilder func flows(_ id: String, in space: Namespace.ID) -> some View {
+        if #available(iOS 26, *) { glassEffectID(id, in: space) } else { self }
+    }
+
+    /// Glass casts light and shadow a little outside its shape, which a scrolling row must not cut off.
+    @ViewBuilder func showsEdges() -> some View {
+        if #available(iOS 17, *) { scrollClipDisabled() } else { self }
+    }
+
+    /// A sheet that is half a page high at first. On iOS 26 its background is glass, which the form lets through.
+    @ViewBuilder func halfSheet() -> some View {
+        if #available(iOS 26, *) { scrollContentBackground(.hidden).presentationDetents([.medium, .large]) } else { presentationDetents([.medium, .large]) }
     }
 
     /// Something that floats at the bottom, with the page going on behind it.
@@ -62,6 +82,11 @@ extension View {
 
     /// Text in a colour. It is darker on a light page, where orange and green are hard to read.
     func ink(_ color: Color) -> some View { modifier(Ink(color: color)) }
+
+    /// A sheet that grows out of the button with the same id. Only iOS 26 can do that with buttons in a bar.
+    @ViewBuilder func growsOut(of id: String, in space: Namespace.ID) -> some View {
+        if #available(iOS 26, *) { navigationTransition(.zoom(sourceID: id, in: space)) } else { self }
+    }
 
     /// A list row that brings its own background.
     func bareRow() -> some View { listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden) }
@@ -205,14 +230,18 @@ extension EmptyPage where Actions == EmptyView {
     init(title: String, symbol: String, text: String) { self.init(title: title, symbol: symbol, text: text) { EmptyView() } }
 }
 
-/// One wide button for the most important thing on a page.
+/// One wide button for the most important thing on a page. It is glass only where it floats above the page.
 struct WideButton: View {
-    let title: String, symbol: String?, isMain: Bool, action: () -> Void
-    init(_ title: String, _ symbol: String? = nil, isMain: Bool = false, action: @escaping () -> Void) {
-        (self.title, self.symbol, self.isMain, self.action) = (title, symbol, isMain, action)
+    let title: String, symbol: String?, isMain: Bool, floats: Bool, action: () -> Void
+    init(_ title: String, _ symbol: String? = nil, isMain: Bool = false, floats: Bool = false, action: @escaping () -> Void) {
+        (self.title, self.symbol, self.isMain, self.floats, self.action) = (title, symbol, isMain, floats, action)
     }
 
     var body: some View {
+        if floats { button.glassButton(isMain: isMain) } else { button.pageButton(isMain: isMain) }
+    }
+
+    private var button: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
@@ -220,7 +249,7 @@ struct WideButton: View {
             }
             .fontWeight(.semibold).frame(maxWidth: .infinity)
         }
-        .glassButton(isMain: isMain).buttonBorderShape(.capsule).controlSize(.large)
+        .buttonBorderShape(.capsule).controlSize(.large)
     }
 }
 
@@ -284,7 +313,7 @@ struct BuildStatus: View {
                 case .working: Button(action: workspace.stopBuild) { Image(systemName: "stop.fill") }.accessibilityLabel("Stop")
                 case .built(let ipa): Button { app.sharing = .init(file: ipa) } label: { Image(systemName: "square.and.arrow.up") }.accessibilityLabel("Export")
                 // Next to a small tab bar there is room for one thing only.
-                case .failed: if !isSmall { Button(action: workspace.startBuild) { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Build again") }
+                case .failed: if !isSmall { Button(action: workspace.startBuild) { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Build Again") }
                 case .idle: EmptyView()
                 }
             }

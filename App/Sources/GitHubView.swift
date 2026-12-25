@@ -40,19 +40,19 @@ struct GitHubView: View {
         .onReceive(NotificationCenter.default.publisher(for: EditorDocument.reloadAll)) { _ in refresh() }
         .task { await loadBranches() }
         .refreshable { await loadBranches() }
-        .confirmationDialog("Changed on both sides", isPresented: .init(get: { conflicts != nil }, set: { if !$0 { conflicts = nil } }), titleVisibility: .visible) {
-            Button("Keep mine for these files") { pull(.mine) }
-            Button("Take GitHub's for these files", role: .destructive) { pull(.theirs) }
-            Button("Send mine as a new branch") { newBranch = "xphone/" + stamp; isSendingCopy = true }
+        .confirmationDialog("Changed on Both Sides", isPresented: .init(get: { conflicts != nil }, set: { if !$0 { conflicts = nil } }), titleVisibility: .visible) {
+            Button("Keep Mine") { pull(.mine) }
+            Button("Replace Mine with GitHub's", role: .destructive) { pull(.theirs) }
+            Button("Send Mine as a New Branch") { newBranch = "xphone/" + stamp; isSendingCopy = true }
         } message: {
             Text((conflicts ?? []).prefix(8).joined(separator: "\n") + "\n\nNothing has been changed yet. A new branch keeps both versions, and Claude can merge them.")
         }
-        .alert("New branch", isPresented: $isNamingBranch) {
+        .alert("New Branch", isPresented: $isNamingBranch) {
             TextField("Name", text: $newBranch).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Create") { let branch = newBranch; run("Making the branch") { try await sync.createBranch(branch) } }
             Button("Cancel", role: .cancel) {}
         }
-        .alert("Send as a new branch", isPresented: $isSendingCopy) {
+        .alert("Send as a New Branch", isPresented: $isSendingCopy) {
             TextField("Name", text: $newBranch).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Send") {
                 let branch = newBranch, text = message.isEmpty ? "Edit on iPhone" : message
@@ -73,7 +73,7 @@ struct GitHubView: View {
         }
         Section {
             TextField("owner/name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).submitLabel(.done)
-            Link("Make an empty repository on GitHub", destination: URL(string: "https://github.com/new")!)
+            Link("Create a Repository on GitHub", destination: URL(string: "https://github.com/new")!)
         } footer: { Text("Make the repository with a README, because an empty one has no branch to connect to.") }
         Section {
             WideButton("Connect", isMain: true) {
@@ -89,13 +89,13 @@ struct GitHubView: View {
     @ViewBuilder private var connected: some View {
         Section {
             VStack(alignment: .leading, spacing: 16) {
-                TileRow(title: hasNews ? newsTitle : "Up to date", detail: "On the branch \(branch)") { IconTile(hasNews ? "arrow.down" : "checkmark", .indigo, side: 46) }
-                if hasNews { WideButton("Get and build", "hammer.fill", isMain: true) { pull(.ask, thenBuild: true) } }
-                WideButton(hasNews ? "Only get the code" : "Get and build", hasNews ? nil : "hammer.fill") { pull(.ask, thenBuild: !hasNews) }
+                TileRow(title: hasNews ? newsTitle : "Up to Date", detail: "On the branch \(branch)") { IconTile(hasNews ? "arrow.down" : "checkmark", .indigo, side: 46) }
+                if hasNews { WideButton("Get and Build", "hammer.fill", isMain: true) { pull(.ask, thenBuild: true) } }
+                WideButton(hasNews ? "Only Get the Code" : "Get and Build", hasNews ? nil : "hammer.fill") { pull(.ask, thenBuild: !hasNews) }
             }
             .padding(.vertical, 6)
-            Toggle("Get new code and build by itself", isOn: .init(get: { workspace.followsGitHub }, set: { workspace.followsGitHub = $0 }))
-        } footer: { Text("By itself works while this project is open, and only when you have no unsent changes.") }
+            Toggle("Get and Build Automatically", isOn: .init(get: { workspace.followsGitHub }, set: { workspace.followsGitHub = $0 }))
+        } footer: { Text("This works while this project is open, and only when you have no unsent changes.") }
         Section {
             if changes.isEmpty { Text("Nothing to send").foregroundStyle(.secondary) } else {
                 ForEach(changes.added, id: \.self) { row($0, "New", .green) }
@@ -106,20 +106,20 @@ struct GitHubView: View {
                     Button { let text = message; run("Sending") { try await sync.push(message: text); message = "" } } label: {
                         Image(systemName: "arrow.up").fontWeight(.bold).frame(width: 22, height: 22)
                     }
-                    .glassButton(isMain: true).buttonBorderShape(.circle).disabled(message.isEmpty || !app.hasToken).accessibilityLabel("Send to GitHub")
+                    .pageButton(isMain: true).buttonBorderShape(.circle).disabled(message.isEmpty || !app.hasToken).accessibilityLabel("Send to GitHub")
                 }
             }
-        } header: { Text("Your changes") } footer: { if !changes.isEmpty, !app.hasToken { Text("Add a GitHub token in Settings first.") } }
+        } header: { Text("Your Changes") } footer: { if !changes.isEmpty, !app.hasToken { Text("Add a GitHub token in Settings first.") } }
             .headerProminence(.increased)
         if !waiting.isEmpty {
-            Section("Not here yet") {
+            Section("Not Here Yet") {
                 ForEach(waiting.prefix(5)) { version in NavigationLink { VersionView(workspace: workspace, version: version) } label: { VersionRow(version: version, isHere: false) } }
             }
             .headerProminence(.increased)
         }
         Section {
             Button(action: askClaude) { TileRow("Open Claude Code", "With this repository and branch filled in", "sparkles", .orange) }
-            Button(action: workspace.askToReport) { TileRow("Send the last build's report", workspace.canReport ? nil : "Build the project first", "paperplane.fill", .blue) }.disabled(!workspace.canReport)
+            Button(action: workspace.askToReport) { TileRow("Send the Last Build Report", workspace.canReport ? nil : "Build the project first", "paperplane.fill", .blue) }.disabled(!workspace.canReport)
         } header: { Text("Claude") } footer: { Text("When Claude pushes its work, get the code here.") }
             .headerProminence(.increased)
         Section { NavigationLink { HistoryView(workspace: workspace) } label: { TileRow("History", nil, "clock.fill", .gray) } }
@@ -138,13 +138,13 @@ struct GitHubView: View {
                 Text(item.name + (item.changed.map { ", " + $0.formatted(.relative(presentation: .named)) } ?? "")).tag(item.name)
             }
         }
-        Button { newBranch = ""; isNamingBranch = true } label: { Label("New branch", systemImage: "plus") }
-        Menu("Merge into this branch") {
+        Button { newBranch = ""; isNamingBranch = true } label: { Label("New Branch", systemImage: "plus") }
+        Menu {
             ForEach(branches.filter { $0.name != branch && $0.name != GitHubSync.reportBranch }) { item in
                 Button(item.name) { run("Merging") { _ = try await sync.merge(item.name) } }
             }
-        }
-        if let link = pullRequestPage { Link("Open a pull request", destination: link) }
+        } label: { Label("Merge into This Branch", systemImage: "arrow.triangle.merge") }
+        if let link = pullRequestPage { Link(destination: link) { Label("Open a Pull Request", systemImage: "arrow.triangle.pull") } }
     }
 
     private func row(_ path: String, _ word: String, _ color: Color) -> some View {
@@ -216,9 +216,8 @@ private struct BranchBar<Items: View>: ViewModifier {
     @ViewBuilder let items: () -> Items
     func body(content: Content) -> some View {
         content.toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                if isShown { Menu { items() } label: { Label("Branches", systemImage: "arrow.triangle.branch") } }
-            }
+            // The whole item is left out. An empty one would still be a circle of glass.
+            if isShown { ToolbarItem(placement: .navigationBarTrailing) { Menu { items() } label: { Label("Branches", systemImage: "arrow.triangle.branch") } } }
         }
     }
 }
@@ -246,8 +245,8 @@ struct ChangeView: View {
                     LazyVStack(alignment: .leading, spacing: 0) { 
                         ForEach(difference.lines) { item in
                             if starts.contains(item.id) {
-                                Button { chosen = item } label: { Label("Undo this change", systemImage: "arrow.uturn.backward").font(.caption) }
-                                    .glassButton().padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 4)
+                                Button { chosen = item } label: { Label("Undo This Change", systemImage: "arrow.uturn.backward").font(.caption) }
+                                    .pageButton().buttonBorderShape(.capsule).padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 4)
                             }
                             line(item)
                         }
@@ -259,13 +258,15 @@ struct ChangeView: View {
         .navigationTitle((path as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) { Button("Undo all", role: .destructive) { isAsking = true }.disabled(isLoading) }
+            ToolbarItem(placement: .primaryAction) { 
+                Button { isAsking = true } label: { Label(isNew ? "Delete File" : "Undo All", systemImage: isNew ? "trash" : "arrow.uturn.backward") }.disabled(isLoading)
+                    .confirmationDialog(isNew ? "Delete this new file?" : "Undo your changes to this file?", isPresented: $isAsking, titleVisibility: .visible) {
+                        Button(isNew ? "Delete File" : "Undo Changes", role: .destructive, action: undo)
+                    } message: { Text(isNew ? "It isn't on GitHub, so it can't be brought back." : "The file goes back to how it was when you last got or sent code. Your changes to it are lost.") }
+            }
         }
-        .confirmationDialog(isNew ? "Delete this new file?" : "Undo your changes to this file?", isPresented: $isAsking, titleVisibility: .visible) {
-            Button(isNew ? "Delete the file" : "Undo the changes", role: .destructive, action: undo)
-        } message: { Text(isNew ? "It isn't on GitHub, so it can't be brought back." : "The file goes back to how it was when you last got or sent code. Your changes to it are lost.") }
         .confirmationDialog("Undo this change?", isPresented: .init(get: { chosen != nil }, set: { if !$0 { chosen = nil } }), titleVisibility: .visible, presenting: chosen) { line in
-            Button("Undo it", role: .destructive) { undo(line) }
+            Button("Undo Change", role: .destructive) { undo(line) }
         } message: { _ in Text("These lines go back to how they were when you last got or sent code. Your other changes stay.") }
         .task { await load() }
     }
@@ -348,10 +349,10 @@ struct ReportView: View {
             Form {
                 if let sent { done(sent) } else { form }
             }
-            .navigationTitle(sent == nil ? "Send this report?" : "Report sent")
+            .navigationTitle(sent == nil ? "Send Report" : "Report Sent")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(sent == nil ? "Cancel" : "Close") { dismiss() }.disabled(isBusy) }
+                ToolbarItem(placement: .cancellationAction) { CancelButton(sent == nil ? "Cancel" : "Close") { dismiss() }.disabled(isBusy) }
                 if sent == nil {
                     ToolbarItem(placement: .confirmationAction) { Button("Send", action: send).disabled(isBusy || sync.repository == nil || !app.hasToken) }
                 }
@@ -375,10 +376,10 @@ struct ReportView: View {
             if let problem { Text(problem).ink(.red) }
             if isBusy { ProgressView("Sending") }
         } footer: { Text("It goes to the branch \(GitHubSync.reportBranch), and to this branch's open pull request if there is one. Your code isn't changed.") }
-        Section("Report, which you can edit") { TextEditor(text: $text).font(.system(.caption, design: .monospaced)).frame(minHeight: 260) }
+        Section("Report, Which You Can Edit") { TextEditor(text: $text).font(.system(.caption, design: .monospaced)).frame(minHeight: 260) }
         Section {
             Button("Read the log (\(log.count) characters)") { showsLog = true }.disabled(log.isEmpty)
-            if !log.isEmpty { Button("Leave the log out", role: .destructive) { log = "" } }
+            if !log.isEmpty { Button("Leave Out the Log", role: .destructive) { log = "" } }
         }
     }
 
@@ -389,12 +390,12 @@ struct ReportView: View {
                 Text("If Claude is watching that pull request, it can start by itself.").font(.footnote)
             } else { TileRow("On the branch \(GitHubSync.reportBranch)", sync.repository, "checkmark", .green) }
             if let problem = sent.problem { Text(problem).font(.footnote) }
-            Link("See it on GitHub", destination: sent.page)
+            Link("View on GitHub", destination: sent.page)
         }
         Section {
             if let text = try? sync.request(for: sent) {
-                Button("Ask Claude Code to fix it") { UIApplication.shared.open(GitHubSync.claudePage(for: text)) }
-                Button("Copy the message") { UIPasteboard.general.string = text }
+                Button("Ask Claude Code to Fix It") { UIApplication.shared.open(GitHubSync.claudePage(for: text)) }
+                Button("Copy Message") { UIPasteboard.general.string = text }
             }
         } footer: { Text("Opens Claude Code with the message written. You press send there.") }
     }

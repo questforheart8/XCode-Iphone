@@ -41,7 +41,7 @@ struct CatalogView: View {
             }
             .id(refresh)
             .padding()
-            if items.isEmpty, isLoaded { EmptyPage(title: "No pictures yet", symbol: "photo.on.rectangle.angled", text: "Add a picture or a colour with the plus button.").padding(.top, 60) }
+            if items.isEmpty, isLoaded { EmptyPage(title: "No Pictures Yet", symbol: "photo.on.rectangle.angled", text: "Add a picture or a colour with the plus button.").padding(.top, 60) }
         }
         .navigationTitle(folder.deletingPathExtension().lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
@@ -52,7 +52,7 @@ struct CatalogView: View {
                     Button { isImporting = true } label: { Label("Pictures from Files", systemImage: "folder") }
                     Button { name = "NewColor"; isNaming = true } label: { Label("Colour", systemImage: "paintpalette") }
                     Divider()
-                    Button { showsFiles = true } label: { Label("Show the catalog's files", systemImage: "folder") }
+                    Button { showsFiles = true } label: { Label("Show Catalog Files", systemImage: "folder") }
                 } label: { Label("Add", systemImage: "plus") }
             }
         }
@@ -71,7 +71,7 @@ struct CatalogView: View {
             guard case .success(let files) = result else { return }
             change { for file in files { try Live.reading(file) { try editor.addPicture($0) } } }
         }
-        .alert("New colour", isPresented: $isNaming) {
+        .alert("New Colour", isPresented: $isNaming) {
             TextField("Name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Add") { change { try editor.addColor(name, .init(light: .init(red: 0, green: 0.48, blue: 1, alpha: 1))) } }
             Button("Cancel", role: .cancel) {}
@@ -102,7 +102,7 @@ private struct CatalogFiles: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
-            FolderView(workspace: workspace, folder: folder).toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+            FolderView(workspace: workspace, folder: folder).toolbar { ToolbarItem(placement: .cancellationAction) { CancelButton("Close") { dismiss() } } }
         }
     }
 }
@@ -164,13 +164,13 @@ private struct CatalogItemView: View {
             case .other(let ending): Section { Text("Xphone can't change .\(ending) sets, and leaves them out of the app.").foregroundStyle(.secondary) }
             }
             if item.kind != .icon {
-                Section("Name in code") {
+                Section("Name in Code") {
                     TextField("Name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done).onSubmit(rename)
                     if name != item.name { Button("Rename", action: rename) }
                 }
             }
             Section {
-                NavigationLink("Show its files") { FolderView(workspace: workspace, folder: item.folder) }
+                NavigationLink("Show Files") { FolderView(workspace: workspace, folder: item.folder) }
                 Button("Delete", role: .destructive) { isDeleting = true }
                     .confirmationDialog("Delete \(item.name)?", isPresented: $isDeleting, titleVisibility: .visible) {
                         Button("Delete", role: .destructive) {
@@ -204,35 +204,35 @@ private struct CatalogItemView: View {
 
     @ViewBuilder private var pictures: some View {
         Section {
-            replace("Change the light picture", isDark: false)
-            replace(editor.picture(of: item, isDark: true) == nil ? "Add a dark picture" : "Change the dark picture", isDark: true)
+            replace("Change Light Picture", isDark: false)
+            replace(editor.picture(of: item, isDark: true) == nil ? "Add Dark Picture" : "Change Dark Picture", isDark: true)
             if editor.picture(of: item, isDark: true) != nil {
-                Button("Remove the dark picture", role: .destructive) { change { try editor.setPicture(nil, of: item, isDark: true) } }
+                Button("Remove Dark Picture", role: .destructive) { change { try editor.setPicture(nil, of: item, isDark: true) } }
             }
         }
         Section {
-            Toggle("Only a shape", isOn: .init(get: { isTemplate }, set: { new in change { try editor.setTemplate(new, of: item) } }))
+            Toggle("Only a Shape", isOn: .init(get: { isTemplate }, set: { new in change { try editor.setTemplate(new, of: item) } }))
         } footer: { Text("The app draws it in the colour of the text or button that it is in, like Xcode's \"Template Image\".") }
     }
 
     private func replace(_ title: String, isDark: Bool) -> some View {
-        Menu(title) {
+        Menu {
             Button { (isForDark, isPicking) = (isDark, true) } label: { Label("From Photos", systemImage: "photo.on.rectangle") }
             Button { (isForDark, isImporting) = (isDark, true) } label: { Label("From Files", systemImage: "folder") }
-        }
+        } label: { Label(title, systemImage: isDark ? "moon" : "sun.max") }
     }
 
     @ViewBuilder private var colors: some View {
         if let color {
             Section {
                 ColorPicker("Light", selection: .init(get: { Color(color.light) }, set: { set(.init(light: .init($0), dark: color.dark)) }), supportsOpacity: true)
-                Toggle("Another colour in Dark Mode", isOn: .init(get: { color.dark != nil }, set: { set(.init(light: color.light, dark: $0 ? color.light : nil)) }))
+                Toggle("Different Colour in Dark Mode", isOn: .init(get: { color.dark != nil }, set: { set(.init(light: color.light, dark: $0 ? color.light : nil)) }))
                 if let dark = color.dark {
                     ColorPicker("Dark", selection: .init(get: { Color(dark) }, set: { set(.init(light: color.light, dark: .init($0))) }), supportsOpacity: true)
                 }
             }
         } else {
-            Section { Button("Choose a colour") { set(.init(light: .init(red: 0, green: 0.48, blue: 1, alpha: 1))) } }
+            Section { Button("Choose a Colour") { set(.init(light: .init(red: 0, green: 0.48, blue: 1, alpha: 1))) } }
         }
     }
 

@@ -17,7 +17,7 @@ struct ProjectQuery: EntityStringQuery {
 }
 
 struct BuildProjectIntent: AppIntent {
-    static let title: LocalizedStringResource = "Build a project"
+    static let title: LocalizedStringResource = "Build a Project"
     static let description = IntentDescription("Opens a project in Xphone and builds its unsigned IPA.")
     /// The compiler runs inside the app, so the app must be open.
     static let openAppWhenRun = true
@@ -32,6 +32,6 @@ struct BuildProjectIntent: AppIntent {
 struct XphoneShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: BuildProjectIntent(), phrases: ["Build my project in \(.applicationName)", "Build \(\.$project) in \(.applicationName)"],
-                    shortTitle: "Build a project", systemImageName: "hammer")
+                    shortTitle: "Build a Project", systemImageName: "hammer")
     }
 }

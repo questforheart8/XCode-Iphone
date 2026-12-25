@@ -71,6 +71,7 @@ struct ProjectsView: View {
     @State private var isImporting = false
     @State private var doomed: URL?
     @State private var search = ""
+    @Namespace private var space
 
     private var found: [URL] { search.isEmpty ? app.projects : app.projects.filter { $0.lastPathComponent.localizedCaseInsensitiveContains(search) } }
 
@@ -82,28 +83,32 @@ struct ProjectsView: View {
             }
             if app.projects.isEmpty {
                 Section {
-                    EmptyPage(title: "No projects yet", symbol: "hammer", text: "Start a new app, or bring one from GitHub or the Files app.") {
+                    EmptyPage(title: "No Projects Yet", symbol: "hammer", text: "Start a new app, or bring one from GitHub or the Files app.") {
                         VStack(spacing: 10) {
-                            WideButton("New project", "plus", isMain: true) { showsNew = true }
+                            WideButton("New Project", "plus", isMain: true) { showsNew = true }
                             WideButton("Get from GitHub", "arrow.down") { showsClone = true }
-                            WideButton("Import a folder or zip", "square.and.arrow.down") { isImporting = true }
+                            WideButton("Import Folder or Zip", "square.and.arrow.down") { isImporting = true }
                         }
                         .frame(maxWidth: 320)
                     }
                     .bareRow()
                 }
             } else if found.isEmpty {
-                EmptyPage(title: "Nothing found", symbol: "magnifyingglass", text: "No project has \u{201C}\(search)\u{201D} in its name.").bareRow()
+                EmptyPage(title: "No Results", symbol: "magnifyingglass", text: "No project has \u{201C}\(search)\u{201D} in its name.").bareRow()
             } else {
-                Section(search.isEmpty ? "All projects" : "Projects") {
+                Section(search.isEmpty ? "All Projects" : "Projects") {
                     ForEach(found, id: \.self) { folder in
                         Button { open(folder) } label: { ProjectRow(folder: folder, repository: app.gitHub(at: folder).repository, hasNews: app.news.contains(folder)) }
-                            .swipeActions { Button("Delete") { doomed = folder }.tint(.red) }
+                            .swipeActions { Button { doomed = folder } label: { Label("Delete", systemImage: "trash") }.tint(.red) }
                             .contextMenu {
                                 Button { open(folder) } label: { Label("Open", systemImage: "folder") }
                                 Button { open(folder); app.workspace(for: folder).startBuild() } label: { Label("Build", systemImage: "hammer") }
                                 Button(role: .destructive) { doomed = folder } label: { Label("Delete", systemImage: "trash") }
                             }
+                            // On the row itself, because a question appears beside what it is about.
+                            .confirmationDialog("Delete \(folder.lastPathComponent)?", isPresented: .init(get: { doomed == folder }, set: { if !$0 { doomed = nil } }), titleVisibility: .visible) {
+                                Button("Delete from This iPhone", role: .destructive) { app.delete(folder) }
+                            } message: { Text("Changes that aren't on GitHub are lost.") }
                     }
                 }
                 .headerProminence(.increased)
@@ -116,24 +121,13 @@ struct ProjectsView: View {
         .navigationTitle("Projects")
         .task { await app.lookForNews() }
         .refreshable { await app.reload(); await app.lookForNews() }
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button { app.showsSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-            }
-        }
-        .searchable(text: $search, prompt: "Search projects")
-        .modifier(AddBar { add })
-        .sheet(isPresented: $showsNew) { NewProjectView().environmentObject(app) }
-        .sheet(isPresented: $showsClone) { CloneView().environmentObject(app) }
-        .sheet(isPresented: $app.showsSettings) { SettingsView().environmentObject(app) }
+        .searchable(text: $search, prompt: "Search Projects")
+        .modifier(ProjectBars(space: space, showSettings: { app.showsSettings = true }) { add })
+        .sheet(isPresented: $showsNew) { NewProjectView().environmentObject(app).growsOut(of: "add", in: space) }
+        .sheet(isPresented: $showsClone) { CloneView().environmentObject(app).growsOut(of: "add", in: space) }
+        .sheet(isPresented: $app.showsSettings) { SettingsView().environmentObject(app).growsOut(of: "settings", in: space) }
         .fileImporter(isPresented: $isImporting, allowedContentTypes: [.folder, .zip]) { result in
             if case .success(let url) = result { app.importProject(url) }
-        }
-        .confirmationDialog("Delete \(doomed?.lastPathComponent ?? "")?", isPresented: .init(get: { doomed != nil }, set: { if !$0 { doomed = nil } }),
-                            titleVisibility: .visible, presenting: doomed) { folder in
-            Button("Delete from this iPhone", role: .destructive) { app.delete(folder) }
-        } message: { _ in
-            Text("Changes that aren't on GitHub are lost.")
         }
     }
 
@@ -141,27 +135,31 @@ struct ProjectsView: View {
 
     private var add: some View {
         Menu {
-            Button { showsNew = true } label: { Label("New project", systemImage: "plus") }
+            Button { showsNew = true } label: { Label("New Project", systemImage: "plus") }
             Button { showsClone = true } label: { Label("Get from GitHub", systemImage: "arrow.down.circle") }
-            Button { isImporting = true } label: { Label("Import a folder or zip", systemImage: "square.and.arrow.down") }
+            Button { isImporting = true } label: { Label("Import Folder or Zip", systemImage: "square.and.arrow.down") }
         } label: { Label("Add", systemImage: "plus") }
     }
 }
 
-/// Search and Add side by side at the bottom, where a thumb reaches them. Before iOS 26, Add is at the top.
-private struct AddBar<Add: View>: ViewModifier {
+/// Settings at the top, and Search and Add side by side at the bottom, where a thumb reaches them. Before iOS 26, Add is at the
+/// top too. The pages that the buttons open grow out of them.
+private struct ProjectBars<Add: View>: ViewModifier {
+    let space: Namespace.ID, showSettings: () -> Void
     @ViewBuilder let add: () -> Add
     func body(content: Content) -> some View {
         if #available(iOS 26, *) {
             content.toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) { settings }.matchedTransitionSource(id: "settings", in: space)
                 DefaultToolbarItem(kind: .search, placement: .bottomBar)
                 ToolbarSpacer(.fixed, placement: .bottomBar)
-                ToolbarItem(placement: .bottomBar) { add().buttonStyle(.glassProminent) }
+                ToolbarItem(placement: .bottomBar) { add().buttonStyle(.glassProminent) }.matchedTransitionSource(id: "add", in: space)
             }
         } else {
-            content.toolbar { ToolbarItem(placement: .navigationBarTrailing) { add() } }
+            content.toolbar { ToolbarItemGroup(placement: .navigationBarTrailing) { add(); settings } }
         }
     }
+    private var settings: some View { Button(action: showSettings) { Label("Settings", systemImage: "gearshape") } }
 }
 
 /// The project that was open last, in its own colours.
@@ -195,7 +193,7 @@ private struct LatestCard: View {
         }
         .foregroundStyle(.white)
         .padding(18)
-        .background(colors.gradient, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .background(colors.gradient, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
     }
@@ -220,7 +218,7 @@ private struct ProjectRow: View {
     var body: some View {
         HStack(spacing: 8) {
             TileRow(title: folder.lastPathComponent, detail: repository ?? "Only on this iPhone") { ProjectTile(folder: folder) }
-            if hasNews { Chip("New code", .accentColor) }
+            if hasNews { Chip("New Code", .accentColor) }
             Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary).accessibilityHidden(true)
         }
     }
@@ -264,8 +262,8 @@ struct WelcomeView: View {
         }
         .bottomBar {
             VStack(spacing: 10) {
-                WideButton("Add the iOS SDK", isMain: true) { done(true) }
-                Button("Do this later") { done(false) }.fontWeight(.semibold).frame(minHeight: 44)
+                WideButton("Add the iOS SDK", isMain: true, floats: true) { done(true) }
+                Button("Set Up Later") { done(false) }.fontWeight(.semibold).frame(minHeight: 44)
             }
             .padding(.horizontal, 28).padding(.vertical, 8).frame(maxWidth: 520)
         }
@@ -328,10 +326,11 @@ struct NewProjectView: View {
                     TextField(suggested, text: $identifier).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                 } header: { Text("Bundle ID") } footer: { Text(problem ?? "Every app needs its own. Two apps with the same one replace each other.") }
             }
-            .navigationTitle("New project")
+            .halfSheet()
+            .navigationTitle("New Project")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { CancelButton { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Create", action: create).disabled(name.isEmpty) }
             }
         }
@@ -370,7 +369,7 @@ struct CloneView: View {
                     if !app.hasToken { Text("Public repositories open without a token. Add one in Settings for private ones, and to send changes.") }
                 }
                 if !known.isEmpty {
-                    Section("Your repositories") {
+                    Section("Your Repositories") {
                         ForEach(known, id: \.self) { item in
                             Button { name = item } label: {
                                 HStack {
@@ -382,10 +381,11 @@ struct CloneView: View {
                     }
                 }
             }
+            .halfSheet()
             .navigationTitle("Get from GitHub")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { CancelButton { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Get", action: clone).disabled(name.isEmpty || isBusy) }
             }
             .task {

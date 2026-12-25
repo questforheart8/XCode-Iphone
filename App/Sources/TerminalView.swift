@@ -73,6 +73,8 @@ struct TerminalView: View {
     @ScaledMetric(relativeTo: .footnote) private var size = 13.0
     private static let quick = ["build", "ls", "git status", "git pull", "git diff", "help"]
 
+    @Namespace private var space
+
     var body: some View {
         ScrollViewReader { reader in
             ScrollView {
@@ -96,11 +98,12 @@ struct TerminalView: View {
                             HStack(spacing: 8) {
                                 ForEach(folder == nil ? ["ls", "help"] : Self.quick, id: \.self) { word in
                                     Button { model.run(word) } label: { Text(word).padding(.horizontal, 15).padding(.vertical, 6).frame(minHeight: 38) }
-                                        .buttonStyle(.plain).floating(in: Capsule(), isInteractive: true)
+                                        .buttonStyle(.plain).floating(in: Capsule(), isInteractive: true).flows(word, in: space)
                                 }
                             }
                             .padding(.horizontal)
                         }
+                        .showsEdges()
                     }
                     HStack(spacing: 8) {
                         Text((model.prompt as NSString).lastPathComponent + " $").foregroundStyle(.secondary).lineLimit(1)
@@ -114,7 +117,7 @@ struct TerminalView: View {
                         }
                         .accessibilityLabel(model.isRunning ? "Stop" : "Run")
                     }
-                    .buttonStyle(.plain).padding(.leading, 18).padding(.trailing, 6).padding(.vertical, 6).frame(minHeight: 50).floating(in: Capsule(), isInteractive: true)
+                    .buttonStyle(.plain).padding(.leading, 18).padding(.trailing, 6).padding(.vertical, 6).frame(minHeight: 50).floating(in: Capsule(), isInteractive: true).flows("line", in: space)
                     .padding(.horizontal)
                 }
             }

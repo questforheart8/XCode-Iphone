@@ -28,7 +28,7 @@ struct DeskView: View {
                 List { FileTree(folder: workspace.scope.root, scope: workspace.scope, current: isRightActive ? right : left, open: show).id(refresh) }
                     .listStyle(.plain).scrollContentBackground(.hidden)
                 NavigationLink { FolderView(workspace: workspace, folder: workspace.folder) } label: { Label("Search, add and manage files", systemImage: "folder.badge.gearshape").font(.footnote) }
-                    .glassButton().padding(8)
+                    .pageButton().buttonBorderShape(.capsule).padding(10)
             }
             .frame(width: 272)
             .floating(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
@@ -59,7 +59,11 @@ struct DeskView: View {
 
     private var tabs: some View {
         HStack {
-            ScrollView(.horizontal, showsIndicators: false) { GlassGroup { openFiles.padding(.vertical, 6) } }
+            ScrollView(.horizontal, showsIndicators: false) {
+                // One piece of glass for all files, like a tab bar, and not one on top of another.
+                if !open.isEmpty { openFiles.padding(4).floating(in: Capsule(), isInteractive: true).padding(.vertical, 6).padding(.horizontal, 4) }
+            }
+            .showsEdges()
             Button { split() } label: { Image(systemName: isSplit ? "rectangle" : "rectangle.split.2x1") }
                 .glassButton().accessibilityLabel(isSplit ? "Show one file" : "Show two files side by side").padding(.horizontal, 8)
         }
@@ -68,7 +72,7 @@ struct DeskView: View {
     /// On iOS 27 the tabs can be dragged into another order.
     @ViewBuilder private var openFiles: some View {
         if #available(iOS 27, *) {
-            HStack(spacing: 6) { ForEach(open) { tab($0.id) }.reorderable() }
+            HStack(spacing: 2) { ForEach(open) { tab($0.id) }.reorderable() }
                 .reorderContainer(for: OpenFile.self) { change in
                     let moved = open.filter { change.sources.contains($0.id) }
                     open.removeAll { change.sources.contains($0.id) }
@@ -76,7 +80,7 @@ struct DeskView: View {
                     if case .before(let next) = change.destination.position { place = open.firstIndex { $0.id == next } ?? place }
                     open.insert(contentsOf: moved, at: place)
                 }
-        } else { HStack(spacing: 6) { ForEach(open) { tab($0.id) } } }
+        } else { HStack(spacing: 2) { ForEach(open) { tab($0.id) } } }
     }
 
     private func tab(_ file: URL) -> some View {
@@ -94,7 +98,6 @@ struct DeskView: View {
         .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
         .background(isCurrent ? Color.primary.opacity(0.1) : Color.clear, in: Capsule())
         .accessibilityElement(children: .contain)
-        .floating(in: Capsule(), isInteractive: true)
     }
 
     @ViewBuilder private func pane(_ file: URL?, isActive: Bool, choose: @escaping () -> Void) -> some View {
@@ -110,7 +113,7 @@ struct DeskView: View {
                 // Another file needs a new editor.
                 .id(file)
             } else {
-                EmptyPage(title: "No file open", symbol: "doc.text", text: "Choose a file on the left.").frame(maxWidth: .infinity, maxHeight: .infinity)
+                EmptyPage(title: "No File Open", symbol: "doc.text", text: "Choose a file on the left.").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity)

@@ -14,7 +14,7 @@ struct PlistView: View {
                 Form {
                     if let problem { Section { Text(problem).ink(.red) } }
                     PlistGroup(value: .init(get: { value }, set: save))
-                    Section { NavigationLink { EditorView(url, workspace: workspace) } label: { TileRow("Edit as text", nil, "chevron.left.forwardslash.chevron.right", .gray) } }
+                    Section { NavigationLink { EditorView(url, workspace: workspace) } label: { TileRow("Edit as Text", nil, "chevron.left.forwardslash.chevron.right", .gray) } }
                 }
                 .navigationTitle(url.lastPathComponent)
                 .subtitle(workspace.name)
@@ -56,18 +56,18 @@ private struct PlistGroup: View {
             Section {
                 ForEach(group.keys.sorted(), id: \.self) { key in
                     PlistRow(name: key, value: .init(get: { group[key] ?? .text("") }, set: { set(key, $0) }))
-                        .swipeActions { Button("Delete") { set(key, nil) }.tint(.red) }
+                        .swipeActions { Button { set(key, nil) } label: { Label("Delete", systemImage: "trash") }.tint(.red) }
                 }
             }
             Section {
                 TextField("Key", text: $newKey).textInputAutocapitalization(.never).autocorrectionDisabled()
                 kinds { set(newKey, $0); newKey = "" }.disabled(newKey.isEmpty || group[newKey] != nil)
-            } header: { Text("Add a value") } footer: { if group[newKey] != nil { Text("There is a value with this key already.") } }
+            } header: { Text("Add a Value") } footer: { if group[newKey] != nil { Text("There is a value with this key already.") } }
         case .list(let items):
             Section {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     PlistRow(name: "Item \(index + 1)", value: .init(get: { item }, set: { set(index, $0) }))
-                        .swipeActions { Button("Delete") { set(index, nil) }.tint(.red) }
+                        .swipeActions { Button { set(index, nil) } label: { Label("Delete", systemImage: "trash") }.tint(.red) }
                 }
                 kinds { value = .list(items + [$0]) }
             }

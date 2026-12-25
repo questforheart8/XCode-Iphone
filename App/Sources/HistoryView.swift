@@ -11,7 +11,7 @@ struct HistoryView: View {
     var body: some View {
         List {
             if isLoading { ProgressView().frame(maxWidth: .infinity).bareRow() }
-            if let note { EmptyPage(title: "No history", symbol: "clock", text: note).bareRow() }
+            if let note { EmptyPage(title: "No History", symbol: "clock", text: note).bareRow() }
             ForEach(versions) { version in
                 NavigationLink { VersionView(workspace: workspace, version: version) } label: {
                     VersionRow(version: version, isHere: version.id == workspace.sync.syncedVersion)

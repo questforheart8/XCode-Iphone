@@ -117,9 +117,9 @@ struct FolderView: View {
         case file, view, folder, rename(URL)
         var title: String {
             switch self {
-            case .file: return "New file"
-            case .view: return "New SwiftUI view"
-            case .folder: return "New folder"
+            case .file: return "New File"
+            case .view: return "New SwiftUI View"
+            case .folder: return "New Folder"
             case .rename: return "Rename"
             }
         }
@@ -133,8 +133,8 @@ struct FolderView: View {
                 if !folders.isEmpty { Section("Folders") { ForEach(folders) { row($0) } }.headerProminence(.increased) }
                 if !files.isEmpty { Section("Files") { ForEach(files) { row($0) } }.headerProminence(.increased) }
                 if items.isEmpty, isLoaded {
-                    EmptyPage(title: "This folder is empty", symbol: "folder", text: "Make a file here, or bring some from the Files app.") {
-                        WideButton("New SwiftUI view", "plus", isMain: true) { begin(.view, "NewView") }.frame(maxWidth: 280)
+                    EmptyPage(title: "Empty Folder", symbol: "folder", text: "Make a file here, or bring some from the Files app.") {
+                        WideButton("New SwiftUI View", "plus", isMain: true) { begin(.view, "NewView") }.frame(maxWidth: 280)
                     }
                     .bareRow()
                 }
@@ -148,7 +148,7 @@ struct FolderView: View {
                         .padding(.vertical, 2)
                     }
                 }
-                if matches.isEmpty { EmptyPage(title: "Nothing found", symbol: "magnifyingglass", text: "Type at least two letters. Xphone looks in all of the project's text files.").bareRow() }
+                if matches.isEmpty { EmptyPage(title: "No Results", symbol: "magnifyingglass", text: "Type at least two letters. Xphone looks in all of the project's text files.").bareRow() }
             }
         }
         .moves(with: items)
@@ -157,12 +157,12 @@ struct FolderView: View {
         .modifier(FileSearch(text: $search, isShown: $isSearching))
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button { isSearching = true } label: { Label("Search in files", systemImage: "magnifyingglass") }.keyboardShortcut("f")
+                Button { isSearching = true } label: { Label("Search in Files", systemImage: "magnifyingglass") }.keyboardShortcut("f")
                 Menu {
-                    Button { begin(.file, "New.swift") } label: { Label("New file", systemImage: "doc.badge.plus") }
-                    Button { begin(.view, "NewView") } label: { Label("New SwiftUI view", systemImage: "square.stack") }
-                    Button { begin(.folder, "New Folder") } label: { Label("New folder", systemImage: "folder.badge.plus") }
-                    Button { isImporting = true } label: { Label("Import files", systemImage: "square.and.arrow.down") }
+                    Button { begin(.file, "New.swift") } label: { Label("New File", systemImage: "doc.badge.plus") }
+                    Button { begin(.view, "NewView") } label: { Label("New SwiftUI View", systemImage: "square.stack") }
+                    Button { begin(.folder, "New Folder") } label: { Label("New Folder", systemImage: "folder.badge.plus") }
+                    Button { isImporting = true } label: { Label("Import Files", systemImage: "square.and.arrow.down") }
                 } label: { Label("Add", systemImage: "plus") }
             }
         }
@@ -184,10 +184,6 @@ struct FolderView: View {
         .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item, .folder], allowsMultipleSelection: true) { result in
             if case .success(let files) = result { bringIn(files) }
         }
-        .confirmationDialog("Delete \(doomed?.lastPathComponent ?? "")?", isPresented: .init(get: { doomed != nil }, set: { if !$0 { doomed = nil } }),
-                            titleVisibility: .visible, presenting: doomed) { item in
-            Button("Delete", role: .destructive) { remove(item) }
-        }
     }
 
     @ViewBuilder private func destination(_ item: URL) -> some View {
@@ -206,12 +202,15 @@ struct FolderView: View {
                 if edited.contains(scope.relative(url)) { Chip("Edited", .orange) }
             }
         }
-        .swipeActions { Button("Delete") { doomed = url }.tint(.red) }
+        .swipeActions { Button { doomed = url } label: { Label("Delete", systemImage: "trash") }.tint(.red) }
         .contextMenu {
             Button { name = url.lastPathComponent; naming = .rename(url) } label: { Label("Rename", systemImage: "pencil") }
             Button { duplicate(url) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
             Button { app.sharing = .init(file: url) } label: { Label("Share", systemImage: "square.and.arrow.up") }
             Button(role: .destructive) { doomed = url } label: { Label("Delete", systemImage: "trash") }
+        }
+        .confirmationDialog("Delete \(url.lastPathComponent)?", isPresented: .init(get: { doomed == url }, set: { if !$0 { doomed = nil } }), titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { remove(url) }
         }
     }
 
@@ -324,10 +323,10 @@ private struct FileSearch: ViewModifier {
     @Binding var isShown: Bool
     func body(content: Content) -> some View {
         if #available(iOS 17, *) {
-            content.searchable(text: $text, isPresented: $isShown, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search in files")
+            content.searchable(text: $text, isPresented: $isShown, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search in Files")
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
         } else {
-            content.searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search in files")
+            content.searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search in Files")
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
         }
     }
@@ -345,7 +344,7 @@ struct PictureView: View {
                         Text("\(Int(image.size.width * image.scale)) × \(Int(image.size.height * image.scale)) pixels").foregroundStyle(.secondary)
                     }
                 }
-            } else { EmptyPage(title: "Can't be shown", symbol: "photo", text: "Xphone can't read this picture.") }
+            } else { EmptyPage(title: "Can't Be Shown", symbol: "photo", text: "Xphone can't read this picture.") }
         }
         .navigationTitle(url.lastPathComponent)
     }
@@ -373,7 +372,7 @@ struct BuildView: View {
             }
             if !others.isEmpty { Section("Warnings") { issues(others) }.headerProminence(.increased) }
             if !workspace.warnings.isEmpty {
-                Section("Left out") { ForEach(workspace.warnings, id: \.self) { TileRow($0, nil, "minus.circle.fill", .gray) } }.headerProminence(.increased)
+                Section("Left Out") { ForEach(workspace.warnings, id: \.self) { TileRow($0, nil, "minus.circle.fill", .gray) } }.headerProminence(.increased)
             }
         }
         .moves(with: workspace.outcome)
@@ -382,7 +381,7 @@ struct BuildView: View {
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button { showsLog = true } label: { Label("Full log", systemImage: "doc.plaintext") }.disabled(workspace.log.isEmpty)
+                Button { showsLog = true } label: { Label("Full Log", systemImage: "doc.plaintext") }.disabled(workspace.log.isEmpty)
             }
         }
         .sheet(isPresented: $showsLog) { TextPage(title: "Log", text: workspace.log) }
@@ -493,14 +492,14 @@ struct BuildView: View {
                 }
                 VStack(spacing: 10) {
                     WideButton("Export IPA", "square.and.arrow.up", isMain: true) { app.sharing = .init(file: ipa) }
-                    WideButton("Build again", action: workspace.startBuild).keyboardShortcut("b")
+                    WideButton("Build Again", action: workspace.startBuild).keyboardShortcut("b")
                 }
             }
         }
         kind
-        Section("After the build") {
+        Section("After the Build") {
             Button(action: workspace.askToReport) { TileRow("Tell Claude", "Sends a report through GitHub", "paperplane.fill", .blue) }
-            Button { showsLog = true } label: { TileRow("Full log", workspace.clock.map { "The build took " + BuildClock.text($0.seconds()) }, "doc.plaintext.fill", .gray) }
+            Button { showsLog = true } label: { TileRow("Full Log", workspace.clock.map { "The build took " + BuildClock.text($0.seconds()) }, "doc.plaintext.fill", .gray) }
         }
         .headerProminence(.increased)
     }
@@ -509,7 +508,7 @@ struct BuildView: View {
         Section {
             if errors.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    TileRow("The build stopped", workspace.clock.map { "After " + BuildClock.text($0.seconds()) }, "xmark.octagon.fill", .red)
+                    TileRow("Build Stopped", workspace.clock.map { "After " + BuildClock.text($0.seconds()) }, "xmark.octagon.fill", .red)
                     Text(text).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
                 }
             } else { issues(errors) }
@@ -517,7 +516,7 @@ struct BuildView: View {
         Section {
             VStack(spacing: 10) {
                 WideButton("Send to Claude", "paperplane.fill", isMain: true, action: workspace.askToReport).disabled(!workspace.canReport)
-                WideButton("Build again", action: workspace.startBuild).keyboardShortcut("b")
+                WideButton("Build Again", action: workspace.startBuild).keyboardShortcut("b")
             }
             .bareRow()
         }
@@ -633,14 +632,14 @@ struct ProjectSettingsView: View {
                     } else { ProjectTile(folder: workspace.folder, side: 92) }
                     if project?.icon?.pathExtension == "icon" {
                         Text("Made in Icon Composer. Xphone draws it flat, without the glass effect.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    } else { PhotosPicker("Change the icon", selection: $picked, matching: .images).font(.subheadline.weight(.semibold)) }
+                    } else { PhotosPicker("Change Icon", selection: $picked, matching: .images).font(.subheadline.weight(.semibold)) }
                 }
                 .frame(maxWidth: .infinity).bareRow()
             }
             if let problem { Section { Label(problem, systemImage: "exclamationmark.triangle.fill").ink(.red) } }
             if apps.count > 1 {
                 Section {
-                    Picker("App to build", selection: .init(get: { chosen }, set: { choose($0) })) {
+                    Picker("App to Build", selection: .init(get: { chosen }, set: { choose($0) })) {
                         ForEach(apps) { item in Text(name(of: item)).tag(Project.App?.some(item)) }
                     }
                 } footer: { Text("This folder has \(apps.count) iPhone apps. The choice stays on this iPhone.") }
@@ -650,7 +649,7 @@ struct ProjectSettingsView: View {
                 field("Bundle ID", \.bundleIdentifier)
                 field("Version", \.version)
                 field("Build", \.buildNumber)
-                field("Oldest iOS", \.deploymentTarget)
+                field("Minimum iOS", \.deploymentTarget)
                 if canSave { Button("Save", action: save).fontWeight(.semibold) }
             } footer: {
                 if place == .spec { Text("These settings are saved in project.yml. Everything else in that file stays as it is.") }
@@ -658,18 +657,18 @@ struct ProjectSettingsView: View {
             }
             if PackageStore.hasPackages(workspace.folder) {
                 Section {
-                    Button("Update the packages", action: updatePackages).disabled(workspace.isBuilding)
+                    Button("Update Packages", action: updatePackages).disabled(workspace.isBuilding)
                     if let packageNote { Text(packageNote).font(.footnote).foregroundStyle(.secondary) }
                 } header: { Text("Packages") } footer: { Text("Builds always use the versions in Package.resolved. This looks for newer ones that the project's rules allow.") }
             }
             Section {
-                Toggle("Save what the app prints", isOn: .init(get: { workspace.keepsLog }, set: { workspace.keepsLog = $0 }))
+                Toggle("Save App Messages", isOn: .init(get: { workspace.keepsLog }, set: { workspace.keepsLog = $0 }))
                 // One file window for each button, because a view can have only one.
-                Button("Read the app's log") { isImportingLog = true }
+                Button("Read App Log") { isImportingLog = true }
                     .fileImporter(isPresented: $isImportingLog, allowedContentTypes: [.plainText]) {
                         if case .success(let file) = $0 { workspace.askToReport(log: file) }
                     }
-                Button("Read a crash file") { isImportingCrash = true }
+                Button("Read Crash File") { isImportingCrash = true }
                     .fileImporter(isPresented: $isImportingCrash, allowedContentTypes: [.item]) {
                         if case .success(let file) = $0 { app.readCrash(file, for: workspace) }
                     }
@@ -678,7 +677,7 @@ struct ProjectSettingsView: View {
             }
             if let project {
                 Section("Parts") {
-                    LabeledContent("Code files", value: "\(project.swiftFiles.count + project.nativeFiles.count)")
+                    LabeledContent("Code Files", value: "\(project.swiftFiles.count + project.nativeFiles.count)")
                     ForEach(project.libraries, id: \.name) { LabeledContent($0.name, value: "library") }
                     ForEach(project.extensions, id: \.name) { LabeledContent($0.name, value: "extension") }
                     ForEach(project.warnings, id: \.self) { Text($0).font(.footnote).foregroundStyle(.secondary) }

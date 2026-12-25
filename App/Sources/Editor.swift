@@ -114,7 +114,7 @@ struct EditorView: View {
         VStack(spacing: 0) {
             if isPane {
                 HStack(spacing: 16) { Text(url.lastPathComponent).font(.footnote).lineLimit(1); Spacer(); outlineMenu; Menu { editing } label: { editLabel } }
-                    .labelStyle(.iconOnly).padding(.horizontal, 14).padding(.vertical, 8).floating(in: Capsule(), isInteractive: true).padding(6)
+                    .labelStyle(.iconOnly).padding(.horizontal, 14).padding(.vertical, 8)
             }
             if let problem = document.problem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).ink(.orange).padding(10).frame(maxWidth: .infinity)
@@ -134,7 +134,7 @@ struct EditorView: View {
         } message: {
             Text("\(uses.places) places in \(uses.files) files. Everything with this name changes, even if it belongs to something else.")
         }
-        .alert("Nothing found", isPresented: .init(get: { note != nil }, set: { if !$0 { note = nil } })) {
+        .alert("No Results", isPresented: .init(get: { note != nil }, set: { if !$0 { note = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(note ?? "") }
         .onDisappear { document.save() }
@@ -154,8 +154,8 @@ struct EditorView: View {
     }
 
     @ViewBuilder private var editing: some View {
-        Button { NotificationCenter.default.post(name: CodeTextView.find, object: url) } label: { Label("Find and replace", systemImage: "magnifyingglass") }
-        Button { document.replace(with: CodeTools.indented(document.text, fileExtension: url.pathExtension)) } label: { Label("Tidy the indentation", systemImage: "text.alignleft") }
+        Button { NotificationCenter.default.post(name: CodeTextView.find, object: url) } label: { Label("Find and Replace", systemImage: "magnifyingglass") }
+        Button { document.replace(with: CodeTools.indented(document.text, fileExtension: url.pathExtension)) } label: { Label("Tidy Indentation", systemImage: "text.alignleft") }
             .disabled(!Highlighter.canColor(url.pathExtension))
     }
 
@@ -475,8 +475,8 @@ final class CodeTextView: UITextView, UITextViewDelegate {
     func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
         guard Highlighter.canColor(fileExtension), let name = CodeTools.word(at: range.location, in: text) else { return nil }
         let own = [
-            UIAction(title: "Go to definition", image: nil) { [weak self] _ in self?.onDefinition(name) },
-            UIAction(title: "Rename everywhere", image: nil) { [weak self] _ in self?.onRename(name) },
+            UIAction(title: "Go to Definition", image: UIImage(systemName: "arrow.turn.down.right")) { [weak self] _ in self?.onDefinition(name) },
+            UIAction(title: "Rename Everywhere", image: UIImage(systemName: "pencil")) { [weak self] _ in self?.onRename(name) },
         ]
         return UIMenu(children: own + suggestedActions)
     }
@@ -632,7 +632,6 @@ final class CodeTextView: UITextView, UITextViewDelegate {
         effect.isInteractive = true
         let glass = UIVisualEffectView(effect: effect)
         glass.cornerConfiguration = .capsule()
-        glass.clipsToBounds = true
         glass.translatesAutoresizingMaskIntoConstraints = false
         bar.addSubview(glass)
         NSLayoutConstraint.activate([
@@ -640,6 +639,11 @@ final class CodeTextView: UITextView, UITextViewDelegate {
             glass.topAnchor.constraint(equalTo: bar.topAnchor, constant: 4), glass.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
         ])
         fill(glass.contentView)
+        // Only the keys are cut off at the ends. The glass itself needs its edge light and shadow.
+        for keys in glass.contentView.subviews where keys is UIScrollView {
+            keys.cornerConfiguration = .capsule()
+            keys.clipsToBounds = true
+        }
         return bar
     }
 

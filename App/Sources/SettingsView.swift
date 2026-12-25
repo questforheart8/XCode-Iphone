@@ -26,7 +26,7 @@ struct SettingsView: View {
                     Stepper(value: $fontSize, in: 9...24) {
                         HStack(spacing: 14) {
                             IconTile("textformat.size", .gray)
-                            Text("Text size")
+                            Text("Text Size")
                             Spacer()
                             Text("\(Int(fontSize))").foregroundStyle(.secondary).monospacedDigit()
                         }
@@ -69,19 +69,19 @@ struct SettingsView: View {
                         TileRow(title: "iOS \(SDKStore.neededVersion) SDK", detail: size.map { "Ready, uses " + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "Ready") { IconTile("shippingbox.fill", .blue, side: 44) }
                         Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(.green).accessibilityHidden(true)
                     }
-                    Button("Remove the SDK", role: .destructive) { isRemoving = true }
+                    Button("Remove SDK", role: .destructive) { isRemoving = true }
                         .confirmationDialog("Remove the SDK? You need the Xcode download to add it again.", isPresented: $isRemoving, titleVisibility: .visible) {
                             Button("Remove", role: .destructive, action: app.removeSDK)
                         }
                 case .needsPreparing:
-                    TileRow(title: "Almost ready", detail: "The SDK is here, and must be prepared once for the compiler.") { IconTile("shippingbox.fill", .orange, side: 44) }
+                    TileRow(title: "Almost Ready", detail: "The SDK is here, and must be prepared once for the compiler.") { IconTile("shippingbox.fill", .orange, side: 44) }
                     WideButton("Prepare", isMain: true, action: app.prepareSDK).bareRow()
                 case .missing:
                     Link(destination: URL(string: "https://developer.apple.com/download/all/?q=Xcode%20\(SDKStore.neededVersion)")!) {
                         TileRow(title: "Download Xcode \(SDKStore.neededVersion)", detail: "From Apple, with your Apple account") { IconTile("1.circle.fill", .blue) }
                     }
                     Button { isImporting = true } label: {
-                        TileRow(title: "Choose the downloaded file", detail: "Xcode_26.5_Apple_silicon.xip, 2.3 GB") { IconTile("2.circle.fill", .blue) }
+                        TileRow(title: "Choose the Downloaded File", detail: "Xcode_26.5_Apple_silicon.xip, 2.3 GB") { IconTile("2.circle.fill", .blue) }
                     }
                 }
             }
@@ -96,9 +96,9 @@ struct SettingsView: View {
         Section {
             if app.hasToken {
                 TileRow("Token", "Saved in this iPhone's keychain", "key.fill", .indigo)
-                Button("Remove the token", role: .destructive) { app.save(token: "") }
+                Button("Remove Token", role: .destructive) { app.save(token: "") }
             } else {
-                Link(destination: GitHubSync.tokenPage) { TileRow(title: "Make a token on GitHub", detail: "Choose \"Only select repositories\" and your app's repositories") { IconTile("1.circle.fill", .indigo) } }
+                Link(destination: GitHubSync.tokenPage) { TileRow(title: "Create a Token on GitHub", detail: "Choose \"Only select repositories\" and your app's repositories") { IconTile("1.circle.fill", .indigo) } }
                 HStack(spacing: 14) {
                     IconTile("2.circle.fill", .indigo)
                     SecureField("Paste it here", text: $token)
@@ -114,6 +114,15 @@ struct DoneButton: View {
     let action: () -> Void
     var body: some View {
         if #available(iOS 26, *) { Button(role: .confirm, action: action) { Label("Done", systemImage: "checkmark") } } else { Button("Done", action: action) }
+    }
+}
+
+/// The cross that leaves a page without doing anything on iOS 26, and the word before that.
+struct CancelButton: View {
+    let title: String, action: () -> Void
+    init(_ title: String = "Cancel", action: @escaping () -> Void) { (self.title, self.action) = (title, action) }
+    var body: some View {
+        if #available(iOS 26, *) { Button(role: .close, action: action) { Label(title, systemImage: "xmark") } } else { Button(title, action: action) }
     }
 }
 

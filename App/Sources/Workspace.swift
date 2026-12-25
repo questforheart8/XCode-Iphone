@@ -58,7 +58,7 @@ final class Workspace: ObservableObject, Identifiable {
     /// The failed build in a few words.
     var failure: String {
         let errors = issues.filter { $0.severity == .error }.count
-        return errors == 0 ? "The build failed" : errors == 1 ? "1 error" : "\(errors) errors"
+        return errors == 0 ? "Build Failed" : errors == 1 ? "1 Error" : "\(errors) Errors"
     }
     var hasNews: Bool { isBuilding || outcome != nil }
     var canReport: Bool { hasBuilt && !isBuilding }
@@ -184,7 +184,7 @@ final class Workspace: ObservableObject, Identifiable {
 
     func askToReport() { app.attempt { app.report = ReportRequest(try buildReport(), self) } }
 
-    /// The file that an app built with "Save messages" writes.
+    /// The file that an app built with "Save App Messages" writes.
     func askToReport(log file: URL) {
         app.attempt {
             let isScoped = file.startAccessingSecurityScopedResource()
