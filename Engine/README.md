@@ -12,3 +12,5 @@ It is a copy of the ready-made library in [xtool-iOS-port](https://github.com/ci
 | This library | `2feb471e5f1453f5df7c2a442b19af64dcae55793b03f05e082f33b9cf36c774` |
 
 What Xphone needs beyond that is done around the library, in `EmbeddedCompiler.swift` and `CrashGuard.swift`.
+
+`swift-folder.tar.xz` holds Swift's standard library module for iPhone and clang's headers, which the library needs beside it. `scripts/prepare-proof.sh` makes it from Swift 6.3.2's open-source code, without Apple files.

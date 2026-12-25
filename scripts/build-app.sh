@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # Builds Xphone itself as an unsigned IPA. Needs a Mac with Xcode and XcodeGen.
-# .toolchain/swift must be there: the "swift" folder that scripts/prepare-proof.sh makes on Linux.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[ -f .toolchain/swift/iphoneos/Swift.swiftmodule/arm64-apple-ios.swiftmodule ] || { echo "error: .toolchain/swift is missing" >&2; exit 1; }
 scripts/unpack-engine.sh
 xcodegen generate --spec App/project.yml --project App
 # SDK27 turns on the few parts that only Xcode 27.1 and later knows.

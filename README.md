@@ -45,4 +45,6 @@ swift run xphone build --proof Examples/HelloXphone /tmp/hello "$SWIFT" /usr/lib
 
 The "Build Xphone" GitHub action is started by hand. It makes Swift's module folder on Linux, builds the app on a Mac with Xcode 26.5 (or 27.2, if you choose it) and `scripts/build-app.sh`, and separately builds the examples against the real SDK with `scripts/check-sdk.sh`.
 
+`codemagic.yaml` is a second way to build the app, with Xcode 27.2 on [Codemagic](https://codemagic.io). Start it by hand there: branch `main`, workflow "Xphone unsigned IPA".
+
 See [docs/compiler-choice.md](docs/compiler-choice.md) for why this compiler was chosen.

@@ -1,0 +1,15 @@
+# Builds Xphone as an unsigned IPA on Codemagic's M2 Mac. There is no "triggering" part, so builds only start by hand.
+workflows:
+  xphone-unsigned:
+    name: Xphone unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: 27.2
+    scripts:
+      - name: Install XcodeGen
+        script: xcodebuild -version && brew install xcodegen
+      - name: Build Xphone
+        script: scripts/build-app.sh
+    artifacts:
+      - .build/ipa/Xphone.ipa
