@@ -70,45 +70,65 @@ struct TerminalView: View {
     let folder: URL?
     @State private var command = ""
     @FocusState private var isTyping: Bool
+    @ScaledMetric(relativeTo: .footnote) private var size = 13.0
+    private static let quick = ["build", "ls", "git status", "git pull", "git diff", "help"]
 
     var body: some View {
         ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
+                LazyVStack(alignment: .leading, spacing: 3) {
                     ForEach(model.lines) { line in
                         Text(line.text.isEmpty ? " " : line.text).foregroundColor(line.isCommand ? .accentColor : .primary)
                             .frame(maxWidth: .infinity, alignment: .leading).id(line.id)
                     }
                 }
-                .font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(8)
+                .font(.system(size: size, design: .monospaced)).textSelection(.enabled).padding(.horizontal).padding(.vertical, 8)
             }
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: model.lines.last?.id) { id in if let id { reader.scrollTo(id, anchor: .bottom) } }
         }
         .onTapGesture { isTyping = true }
         .bottomBar {
             GlassGroup {
-                HStack(spacing: 8) {
+                VStack(spacing: 8) {
+                    if command.isEmpty, !model.isRunning {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(folder == nil ? ["ls", "help"] : Self.quick, id: \.self) { word in
+                                    Button { model.run(word) } label: { Text(word).padding(.horizontal, 15).padding(.vertical, 6).frame(minHeight: 38) }
+                                        .buttonStyle(.plain).floating(in: Capsule(), isInteractive: true)
+                                }
+                            }
+                            .padding(.horizontal)
+                        }
+                    }
                     HStack(spacing: 8) {
                         Text((model.prompt as NSString).lastPathComponent + " $").foregroundStyle(.secondary).lineLimit(1)
                         TextField("command", text: $command).focused($isTyping).textInputAutocapitalization(.never).autocorrectionDisabled()
                             .keyboardType(.asciiCapable).submitLabel(.go).onSubmit(run)
-                        Button { if let old = model.previous() { command = old } } label: { Image(systemName: "chevron.up") }.accessibilityLabel("Earlier command")
-                        Button { command = model.next() } label: { Image(systemName: "chevron.down") }.accessibilityLabel("Later command")
+                        Button { if let old = model.previous() { command = old } } label: { Image(systemName: "chevron.up").frame(width: 30, height: 38) }.accessibilityLabel("Earlier command")
+                        Button { command = model.next() } label: { Image(systemName: "chevron.down").frame(width: 30, height: 38) }.accessibilityLabel("Later command")
+                        Button(action: model.isRunning ? model.stop : run) {
+                            Image(systemName: model.isRunning ? "stop.fill" : "arrow.up").fontWeight(.bold).foregroundStyle(.white).frame(width: 38, height: 38)
+                                .background(model.isRunning ? Color.red : Color.accentColor, in: Circle())
+                        }
+                        .accessibilityLabel(model.isRunning ? "Stop" : "Run")
                     }
-                    .padding(.horizontal, 14).frame(height: 44).floating(in: Capsule(), isInteractive: true)
-                    if model.isRunning {
-                        Button(role: .destructive, action: model.stop) { Image(systemName: "stop.fill").frame(width: 44, height: 44) }
-                            .floating(in: Circle(), isInteractive: true).accessibilityLabel("Stop")
-                    }
+                    .buttonStyle(.plain).padding(.leading, 18).padding(.trailing, 6).padding(.vertical, 6).frame(minHeight: 50).floating(in: Capsule(), isInteractive: true)
+                    .padding(.horizontal)
                 }
             }
-            .font(.system(size: 13, design: .monospaced)).padding(.horizontal).padding(.vertical, 8)
+            .font(.system(size: size, design: .monospaced)).padding(.vertical, 8)
+            .moves(with: command.isEmpty)
+            .moves(with: model.isRunning)
         }
         .navigationTitle("Terminal")
+        .navigationBarTitleDisplayMode(.inline)
         .task { if let folder { await model.enter(folder) } }
     }
 
     private func run() {
+        guard !command.isEmpty else { return isTyping = true }
         // iOS turns typed quotes into curly ones on some keyboards.
         let clean = command.replacingOccurrences(of: "[\u{201C}\u{201D}]", with: "\"", options: .regularExpression)
             .replacingOccurrences(of: "[\u{2018}\u{2019}]", with: "'", options: .regularExpression)

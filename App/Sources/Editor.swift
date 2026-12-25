@@ -117,14 +117,15 @@ struct EditorView: View {
                     .labelStyle(.iconOnly).padding(.horizontal, 14).padding(.vertical, 8).floating(in: Capsule(), isInteractive: true).padding(6)
             }
             if let problem = document.problem {
-                Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).padding(8).frame(maxWidth: .infinity).background(.yellow.opacity(0.3))
+                Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).ink(.orange).padding(10).frame(maxWidth: .infinity)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous)).padding(.horizontal, 8)
             }
             CodeEditor(document: document, version: document.version, fontSize: fontSize, issues: issues, completion: workspace.completion, jump: jump,
                        onDefinition: showDefinition, onRename: askForName)
                 // The text goes on behind the glass bars.
                 .ignoresSafeArea(.container, edges: isPane ? .bottom : .vertical)
         }
-        .modifier(EditorBar(title: isPane ? nil : url.lastPathComponent, workspace: workspace, outline: { outlineMenu }, editing: { editing }))
+        .modifier(EditorBar(title: isPane ? nil : url.lastPathComponent, folder: (workspace.scope.relative(url.resolvingSymlinksInPath()) as NSString).deletingLastPathComponent, workspace: workspace, outline: { outlineMenu }, editing: { editing }))
         .sheet(item: $asked) { asked in DefinitionView(name: asked.name, places: asked.places, workspace: workspace) }
         .alert("Rename \(renamed)", isPresented: $isRenaming) {
             TextField("New name", text: $newName).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -201,14 +202,16 @@ struct EditorView: View {
 
 /// A title and buttons at the top of the screen, for an editor that has the screen to itself.
 private struct EditorBar<Outline: View, Editing: View>: ViewModifier {
-    let title: String?, workspace: Workspace
+    let title: String?, folder: String
+    @ObservedObject var workspace: Workspace
     @ViewBuilder let outline: () -> Outline
     @ViewBuilder let editing: () -> Editing
 
     func body(content: Content) -> some View {
         if let title {
             // The code gets the whole screen, without the tabs.
-            buttons(content.navigationTitle(title).navigationBarTitleDisplayMode(.inline).toolbar(.hidden, for: .tabBar))
+            buttons(content.modifier(EditorBuildBar(workspace: workspace)).navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                .subtitle(folder.isEmpty ? workspace.name : folder).toolbar(.hidden, for: .tabBar))
         } else { content }
     }
 
@@ -239,6 +242,28 @@ private struct EditorBar<Outline: View, Editing: View>: ViewModifier {
     }
 }
 
+/// How a build goes that was started from the editor, where there are no tabs.
+private struct EditorBuildBar: ViewModifier {
+    @ObservedObject var workspace: Workspace
+    @Environment(\.dismiss) private var dismiss
+    /// Builds that were already over when the editor opened are old news.
+    @State private var isNew = false
+
+    func body(content: Content) -> some View {
+        // The bar is always there, even when it is empty, so that the editor stays the same view and keeps its cursor.
+        content.bottomBar {
+            if isNew, workspace.hasNews {
+                FloatingBuildStatus(workspace: workspace) {
+                    dismiss()
+                    workspace.wantsBuildPage = true
+                }
+            }
+        }
+        .onAppear { if workspace.isBuilding { isNew = true } }
+        .onChange(of: workspace.isBuilding) { if $0 { isNew = true } }
+    }
+}
+
 /// The places that declare a name.
 private struct DefinitionView: View {
     let name: String, places: [FileScope.Match], workspace: Workspace
@@ -254,13 +279,14 @@ private struct DefinitionView: View {
                                 Text(place.text).font(.system(.footnote, design: .monospaced)).lineLimit(2)
                                 Text("\(place.path), line \(place.line)").font(.caption).foregroundStyle(.secondary)
                             }
+                            .padding(.vertical, 2)
                         }
                     }
                     .navigationTitle(name)
                     .navigationBarTitleDisplayMode(.inline)
                 }
             }
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { DoneButton { dismiss() } } }
         }
     }
 
@@ -315,6 +341,20 @@ struct CodeEditor: UIViewRepresentable {
     final class Coordinator { var version = -1, jump: EditorView.Jump? }
 }
 
+/// Colours for code that are easy to read on white and on black.
+private enum CodeColors {
+    static let page = pair(0xFFFFFF, 0x101014), line = pair(0xEEF4FF, 0x1B2233)
+    static let keyword = pair(0x9B2393, 0xFF7AB2), type = pair(0x0B4F79, 0x9CE3F5), string = pair(0xC41A16, 0xFF8A7A)
+    static let number = pair(0x1C00CF, 0xD9C97C), attribute = pair(0x8A4B00, 0xFFB86B), comment = pair(0x5D6C79, 0x9AA7B4)
+
+    private static func pair(_ light: Int, _ dark: Int) -> UIColor {
+        UIColor { look in
+            let hex = look.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1)
+        }
+    }
+}
+
 /// A text view with line numbers, colours, issue marks and a row of keys above the keyboard.
 final class CodeTextView: UITextView, UITextViewDelegate {
     static let find = Notification.Name("XphoneFind")
@@ -328,6 +368,8 @@ final class CodeTextView: UITextView, UITextViewDelegate {
 
     private let fileExtension: String
     private let gutter = Gutter()
+    /// Lies behind the text, on the line where the cursor is.
+    private let currentLine = UIView()
     private let suggestions = UIStackView()
     private var lineStarts = [0]
     private var coloring: DispatchWorkItem?
@@ -354,9 +396,13 @@ final class CodeTextView: UITextView, UITextViewDelegate {
         keyboardDismissMode = .interactive
         alwaysBounceVertical = true
         isFindInteractionEnabled = true
-        backgroundColor = .systemBackground
+        backgroundColor = CodeColors.page
+        currentLine.backgroundColor = CodeColors.line
+        currentLine.isUserInteractionEnabled = false
+        insertSubview(currentLine, at: 0)
         gutter.editor = self
-        gutter.backgroundColor = .secondarySystemBackground
+        gutter.backgroundColor = .clear
+        gutter.isOpaque = false
         gutter.contentMode = .redraw
         gutter.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapGutter)))
         addSubview(gutter)
@@ -409,7 +455,21 @@ final class CodeTextView: UITextView, UITextViewDelegate {
         updateSuggestions()
     }
 
-    func textViewDidChangeSelection(_ textView: UITextView) { updateSuggestions() }
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        updateSuggestions()
+        showCurrentLine()
+    }
+    func textViewDidBeginEditing(_ textView: UITextView) { showCurrentLine() }
+    func textViewDidEndEditing(_ textView: UITextView) { showCurrentLine() }
+
+    private func showCurrentLine() {
+        currentLine.isHidden = !isFirstResponder || selectedRange.length > 0
+        guard !currentLine.isHidden, let place = selectedTextRange?.start else { return }
+        let caret = caretRect(for: place)
+        // Before the text is laid out, the cursor has no place yet.
+        guard caret.origin.y.isFinite, caret.height.isFinite else { return currentLine.isHidden = true }
+        currentLine.frame = CGRect(x: 0, y: caret.minY, width: max(bounds.width, contentSize.width), height: caret.height)
+    }
 
     /// Adds two commands to the menu that a selected or touched word gets.
     func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
@@ -454,12 +514,12 @@ final class CodeTextView: UITextView, UITextViewDelegate {
         for part in Highlighter.parts(of: text, fileExtension: fileExtension) {
             let color: UIColor
             switch part.kind {
-            case .comment: color = .systemGray
-            case .string: color = .systemRed
-            case .number: color = .systemBlue
-            case .keyword: color = .systemPink
-            case .attribute: color = .systemOrange
-            case .type: color = .systemTeal
+            case .comment: color = CodeColors.comment
+            case .string: color = CodeColors.string
+            case .number: color = CodeColors.number
+            case .keyword: color = CodeColors.keyword
+            case .attribute: color = CodeColors.attribute
+            case .type: color = CodeColors.type
             }
             textStorage.addAttribute(.foregroundColor, value: color, range: part.range)
         }
@@ -470,7 +530,7 @@ final class CodeTextView: UITextView, UITextViewDelegate {
 
     private func layoutGutter() {
         let digits = max(2, String(lineStarts.count).count)
-        let width = ceil(CGFloat(digits) * fontSize * 0.62) + 12
+        let width = ceil(CGFloat(digits) * fontSize * 0.62) + 16
         if textContainerInset.left != width { textContainerInset = UIEdgeInsets(top: 8, left: width, bottom: 40, right: 4) }
         gutter.frame = CGRect(x: contentOffset.x, y: contentOffset.y, width: width, height: bounds.height)
         gutter.setNeedsDisplay()
@@ -479,6 +539,7 @@ final class CodeTextView: UITextView, UITextViewDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         layoutGutter()
+        showCurrentLine()
         bringSubviewToFront(gutter)
     }
 
@@ -518,7 +579,7 @@ final class CodeTextView: UITextView, UITextViewDelegate {
             }
             let color: UIColor = issue == nil ? .secondaryLabel : issue?.severity == .error ? .white : .black
             let label = NSAttributedString(string: "\(line)", attributes: [.font: font, .foregroundColor: color]), size = label.size()
-            label.draw(at: CGPoint(x: gutter.bounds.width - size.width - 6, y: rect.midY - size.height / 2))
+            label.draw(at: CGPoint(x: gutter.bounds.width - size.width - 8, y: rect.midY - size.height / 2))
         }
     }
 
@@ -634,7 +695,8 @@ final class CodeTextView: UITextView, UITextViewDelegate {
                 self.replace(range, withText: name)
                 self.textViewDidChange(self)
             }
-            key.configuration?.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.2)
+            key.configuration?.background.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.16)
+            key.configuration?.cornerStyle = .capsule
             suggestions.addArrangedSubview(key)
         }
     }

@@ -13,7 +13,14 @@ struct ProjectView: View {
     var body: some View {
         tabs.modifier(BuildAccessory(workspace: workspace, isHidden: place == .build) { place = .build })
             .feelsBuilds(of: workspace)
-            .onAppear(perform: workspace.startFollowing)
+            .onAppear { workspace.startFollowing(); showBuildPage() }
+            .onChange(of: workspace.wantsBuildPage) { _ in showBuildPage() }
+    }
+
+    private func showBuildPage() {
+        guard workspace.wantsBuildPage else { return }
+        workspace.wantsBuildPage = false
+        place = .build
     }
 
     private var errors: Int { workspace.issues.filter { $0.severity == .error }.count }
@@ -40,26 +47,47 @@ struct ProjectView: View {
         }
     }
 
-    /// iOS 27 can set one tab apart from the others.
-    @available(iOS 18, *) private var buildRole: TabRole? { if #available(iOS 27, *) { return .prominent } else { return nil } }
+    /// Sets Build apart from the other tabs, as a round button of its own. iOS 27 has a role for that. iOS 26 does it only for
+    /// the search tab, whose name and picture can be changed.
+    @available(iOS 18, *) private var buildRole: TabRole? {
+        if #available(iOS 27, *) { return .prominent } else if #available(iOS 26, *), width == .compact { return .search } else { return nil }
+    }
 
     private var files: some View {
-        page { if width == .regular { DeskView(workspace: workspace) } else { FolderView(workspace: workspace, folder: workspace.folder) } }
+        page { if width == .regular { DeskView(workspace: workspace) } else { FolderView(workspace: workspace, folder: workspace.folder, isRoot: true) } }
     }
     private var gitHub: some View { page { GitHubView(workspace: workspace) } }
     private var terminal: some View { page { TerminalView(model: app.terminal, folder: workspace.folder) } }
     private var settings: some View { page { ProjectSettingsView(workspace: workspace) } }
-    private var build: some View { page { BuildView(workspace: workspace) } }
+    private var build: some View { page(hasButton: false) { BuildView(workspace: workspace) } }
 
-    private func page<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    private func page<Content: View>(hasButton: Bool = true, @ViewBuilder _ content: () -> Content) -> some View {
         NavigationStack {
             content()
-                .navigationTitle(workspace.name)
-                .navigationBarTitleDisplayMode(.inline)
+                .modifier(OlderBuildBar(workspace: workspace, isHidden: place == .build) { place = .build })
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) { Button { app.current = nil } label: { Label("Projects", systemImage: "square.grid.2x2") } }
-                    ToolbarItem(placement: .navigationBarTrailing) { BuildButton(workspace: workspace) }
                 }
+                .modifier(WideBuildButton(workspace: workspace, isShown: width == .regular && hasButton))
+        }
+    }
+}
+
+/// On an iPad the Build button is always at the top. On an iPhone it is beside the tabs.
+private struct WideBuildButton: ViewModifier {
+    let workspace: Workspace, isShown: Bool
+    func body(content: Content) -> some View {
+        if isShown { content.toolbar { ToolbarItem(placement: .navigationBarTrailing) { BuildButton(workspace: workspace) } } } else { content }
+    }
+}
+
+/// The build's line above the tabs, on systems whose tab bar has no place for it.
+private struct OlderBuildBar: ViewModifier {
+    @ObservedObject var workspace: Workspace
+    let isHidden: Bool, open: () -> Void
+    func body(content: Content) -> some View {
+        if BuildAccessory.hasSystemPlace { content } else {
+            content.bottomBar { if !isHidden, workspace.hasNews { FloatingBuildStatus(workspace: workspace, open: open) } }
         }
     }
 }
@@ -69,8 +97,15 @@ struct ProjectView: View {
 struct FolderView: View {
     @ObservedObject var workspace: Workspace
     let folder: URL
+    /// The project's own folder, which has the project's name in large letters.
+    var isRoot = false
+    private struct Item: Identifiable, Equatable { let id: URL, isFolder: Bool, detail: String? }
     @EnvironmentObject private var app: AppModel
-    @State private var items: [URL] = []
+    @State private var items: [Item] = []
+    @State private var isLoaded = false
+    /// Paths with changes that aren't on GitHub yet.
+    @State private var edited: Set<String> = []
+    @State private var isSearching = false
     @State private var search = ""
     @State private var matches: [FileScope.Match] = []
     @State private var naming: Naming?
@@ -94,50 +129,43 @@ struct FolderView: View {
     var body: some View {
         List {
             if search.isEmpty {
-                ForEach(items, id: \.self) { item in
-                    NavigationLink { destination(item) } label: { Label(item.lastPathComponent, systemImage: icon(item)) }
-                        .swipeActions { Button("Delete") { doomed = item }.tint(.red) }
-                        .contextMenu {
-                            Button { name = item.lastPathComponent; naming = .rename(item) } label: { Label("Rename", systemImage: "pencil") }
-                            Button { duplicate(item) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
-                            Button { app.sharing = .init(file: item) } label: { Label("Share", systemImage: "square.and.arrow.up") }
-                        }
+                let folders = items.filter(\.isFolder), files = items.filter { !$0.isFolder }
+                if !folders.isEmpty { Section("Folders") { ForEach(folders) { row($0) } }.headerProminence(.increased) }
+                if !files.isEmpty { Section("Files") { ForEach(files) { row($0) } }.headerProminence(.increased) }
+                if items.isEmpty, isLoaded {
+                    EmptyPage(title: "This folder is empty", symbol: "folder", text: "Make a file here, or bring some from the Files app.") {
+                        WideButton("New SwiftUI view", "plus", isMain: true) { begin(.view, "NewView") }.frame(maxWidth: 280)
+                    }
+                    .bareRow()
                 }
-                if items.isEmpty { Text("This folder is empty.").foregroundStyle(.secondary) }
             } else {
                 ForEach(Array(matches.enumerated()), id: \.offset) { _, match in
                     NavigationLink { EditorView(scope.root.appendingPathComponent(match.path), workspace: workspace, line: match.line) } label: {
-                        VStack(alignment: .leading) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(match.text.trimmingCharacters(in: .whitespaces)).font(.system(.footnote, design: .monospaced)).lineLimit(2)
                             Text("\(match.path), line \(match.line)").font(.caption).foregroundStyle(.secondary)
                         }
+                        .padding(.vertical, 2)
                     }
                 }
-                if matches.isEmpty { Text("Nothing found.").foregroundStyle(.secondary) }
+                if matches.isEmpty { EmptyPage(title: "Nothing found", symbol: "magnifyingglass", text: "Type at least two letters. Xphone looks in all of the project's text files.").bareRow() }
             }
         }
-        .bottomBar {
-            GlassGroup {
-                HStack(spacing: 8) {
-                    HStack {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("Search in files", text: $search).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Clear") }
-                    }
-                    .padding(.horizontal, 14).frame(height: 44).floating(in: Capsule(), isInteractive: true)
-                    Menu {
-                        Button { begin(.file, "New.swift") } label: { Label("New file", systemImage: "doc.badge.plus") }
-                        Button { begin(.view, "NewView") } label: { Label("New SwiftUI view", systemImage: "square.stack") }
-                        Button { isImporting = true } label: { Label("Import files", systemImage: "square.and.arrow.down") }
-                        Button { begin(.folder, "New Folder") } label: { Label("New folder", systemImage: "folder.badge.plus") }
-                    } label: { Image(systemName: "plus").font(.title3).frame(width: 44, height: 44) }
-                        .floating(in: Circle(), isInteractive: true).accessibilityLabel("Add")
-                }
-            }
-            .padding(.horizontal).padding(.vertical, 8)
-        }
+        .moves(with: items)
         .navigationTitle(folder.lastPathComponent)
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarTitleDisplayMode(isRoot ? .large : .inline)
+        .modifier(FileSearch(text: $search, isShown: $isSearching))
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button { isSearching = true } label: { Label("Search in files", systemImage: "magnifyingglass") }.keyboardShortcut("f")
+                Menu {
+                    Button { begin(.file, "New.swift") } label: { Label("New file", systemImage: "doc.badge.plus") }
+                    Button { begin(.view, "NewView") } label: { Label("New SwiftUI view", systemImage: "square.stack") }
+                    Button { begin(.folder, "New Folder") } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                    Button { isImporting = true } label: { Label("Import files", systemImage: "square.and.arrow.down") }
+                } label: { Label("Add", systemImage: "plus") }
+            }
+        }
         .onAppear(perform: reload)
         .onChange(of: workspace.isBuilding) { _ in reload() }
         .onReceive(NotificationCenter.default.publisher(for: EditorDocument.reloadAll)) { _ in reload() }
@@ -170,12 +198,37 @@ struct FolderView: View {
         else { EditorView(item, workspace: workspace) }
     }
 
-    private func icon(_ item: URL) -> String {
-        if scope.isFolder(item) { return ["xcodeproj": "hammer", "xcassets": "photo.on.rectangle"][item.pathExtension] ?? "folder" }
-        return ["swift": "swift", "png": "photo", "jpg": "photo", "json": "curlybraces", "plist": "list.bullet.rectangle", "md": "text.alignleft"][item.pathExtension] ?? "doc"
+    private func row(_ item: Item) -> some View {
+        let url = item.id, look = FileLook(url, isFolder: item.isFolder)
+        return NavigationLink { destination(url) } label: {
+            HStack(spacing: 8) {
+                TileRow(look.title, item.detail, look.symbol, look.color)
+                if edited.contains(scope.relative(url)) { Chip("Edited", .orange) }
+            }
+        }
+        .swipeActions { Button("Delete") { doomed = url }.tint(.red) }
+        .contextMenu {
+            Button { name = url.lastPathComponent; naming = .rename(url) } label: { Label("Rename", systemImage: "pencil") }
+            Button { duplicate(url) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
+            Button { app.sharing = .init(file: url) } label: { Label("Share", systemImage: "square.and.arrow.up") }
+            Button(role: .destructive) { doomed = url } label: { Label("Delete", systemImage: "trash") }
+        }
     }
 
-    private func reload() { items = (try? scope.children(of: folder)) ?? [] }
+    private func reload() {
+        items = ((try? scope.children(of: folder)) ?? []).map { url in
+            guard scope.isFolder(url) else { return Item(id: url, isFolder: false, detail: nil) }
+            let count = url.pathExtension == "xcassets" ? (try? CatalogEditor(url).items().count) ?? 0 : (try? scope.children(of: url).count) ?? 0
+            return Item(id: url, isFolder: true, detail: count == 1 ? "1 item" : "\(count) items")
+        }
+        isLoaded = true
+        let sync = workspace.sync
+        guard sync.repository != nil else { return edited = [] }
+        Task {
+            let changes = await Task.detached(priority: .utility) { try? sync.status() }.value
+            edited = Set((changes?.added ?? []) + (changes?.changed ?? []))
+        }
+    }
     private func begin(_ kind: Naming, _ suggestion: String) { (name, naming) = (suggestion, kind) }
 
     /// Tells the Xcode project about files that come and go, if there is one.
@@ -248,19 +301,51 @@ struct FolderView: View {
     }
 }
 
+/// A file's name, picture and colour in lists. Swift files are orange, folders blue, and pictures teal.
+struct FileLook {
+    let title: String, symbol: String, color: Color
+
+    init(_ url: URL, isFolder: Bool) {
+        let kind = url.pathExtension.lowercased()
+        title = kind == "xcassets" ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent
+        if isFolder {
+            (symbol, color) = ["xcassets": ("photo.on.rectangle.angled", Color.teal), "xcodeproj": ("hammer.fill", .indigo), "icon": ("app.fill", .teal)][kind] ?? ("folder.fill", .blue)
+        } else if PictureView.types.contains(kind) { (symbol, color) = ("photo.fill", .teal) } else {
+            (symbol, color) = ["swift": ("swift", Color.orange), "c": ("c.square.fill", .blue), "m": ("m.square.fill", .blue), "mm": ("m.square.fill", .blue),
+                               "cpp": ("c.square.fill", .blue), "h": ("h.square.fill", .purple), "json": ("curlybraces", .gray), "plist": ("list.bullet", .gray),
+                               "yml": ("shippingbox.fill", .gray), "md": ("text.alignleft", .gray), "resolved": ("lock.fill", .gray)][kind] ?? ("doc.fill", .gray)
+        }
+    }
+}
+
+/// A search field that comes when it is asked for, and otherwise by pulling the list down.
+private struct FileSearch: ViewModifier {
+    @Binding var text: String
+    @Binding var isShown: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 17, *) {
+            content.searchable(text: $text, isPresented: $isShown, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search in files")
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+        } else {
+            content.searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search in files")
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+        }
+    }
+}
+
 struct PictureView: View {
     static let types = ["png", "jpg", "jpeg", "heic", "gif", "webp", "pdf", "svg"]
     let url: URL
     var body: some View {
         Group {
             if let image = Live.picture(url) {
-                VStack {
-                    Image(uiImage: image).resizable().scaledToFit().padding()
+                VStack(spacing: 12) {
+                    Image(uiImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous)).padding()
                     if !["pdf", "svg"].contains(url.pathExtension.lowercased()) {
                         Text("\(Int(image.size.width * image.scale)) × \(Int(image.size.height * image.scale)) pixels").foregroundStyle(.secondary)
                     }
                 }
-            } else { Text("This picture can't be shown.") }
+            } else { EmptyPage(title: "Can't be shown", symbol: "photo", text: "Xphone can't read this picture.") }
         }
         .navigationTitle(url.lastPathComponent)
     }
@@ -272,68 +357,230 @@ struct BuildView: View {
     @ObservedObject var workspace: Workspace
     @EnvironmentObject private var app: AppModel
     @State private var showsLog = false
+    @State private var version: String?
+    @ScaledMetric(relativeTo: .largeTitle) private var ring: CGFloat = 168
+
+    private var errors: [Diagnostic] { workspace.issues.filter { $0.severity == .error } }
+    private var others: [Diagnostic] { workspace.issues.filter { $0.severity != .error } }
 
     var body: some View {
         List {
-            Section {
-                switch workspace.state {
-                case .idle: Button(action: workspace.startBuild) { Label("Build IPA", systemImage: "hammer.fill").frame(maxWidth: .infinity).padding(.vertical, 6) }.glassButton(isMain: true).listRowBackground(Color.clear)
-                case .working(let step):
-                    HStack { ProgressView().padding(.trailing, 6); Text(step) }
-                    Button("Stop", action: workspace.stopBuild)
-                case .built(let ipa):
-                    Label("Built \(ipa.lastPathComponent)", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    Button { app.sharing = .init(file: ipa) } label: { Label("Export the unsigned IPA", systemImage: "square.and.arrow.up") }
-                    Button("Build again", action: workspace.startBuild)
-                case .failed(let text):
-                    Label("The build failed", systemImage: "xmark.octagon.fill").foregroundStyle(.red)
-                    if !workspace.issues.contains(where: { $0.severity == .error }) {
-                        Text(text).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-                    }
-                    Button("Build again", action: workspace.startBuild)
-                }
-                Toggle("Debug build", isOn: .init(get: { workspace.isDebug }, set: { workspace.isDebug = $0 })).disabled(workspace.isBuilding)
-                if app.sdk != .ready { Text("The iOS SDK is missing. Add it in Settings, on the first screen.").foregroundStyle(.secondary) }
-            } footer: { Text("The IPA is unsigned. Sign it in your installer. A debug build includes the code marked #if DEBUG and uses the project's Debug settings.") }
-
-            if workspace.canReport {
-                Section {
-                    Button(action: workspace.askToReport) { Label("Send the report to Claude", systemImage: "paperplane") }
-                    Button { showsLog = true } label: { Label("Full log", systemImage: "doc.plaintext") }
-                }
+            switch workspace.state {
+            case .idle: idle
+            case .working: working
+            case .built(let ipa): built(ipa)
+            case .failed(let text): failed(text)
             }
-            if !workspace.issues.isEmpty {
-                Section("Messages") {
-                    ForEach(Array(workspace.issues.enumerated()), id: \.offset) { _, issue in
-                        let file = URL(fileURLWithPath: issue.file)
-                        if FileManager.default.fileExists(atPath: file.path), file.resolvingSymlinksInPath().path.hasPrefix(workspace.scope.root.path + "/") {
-                            NavigationLink { EditorView(file, workspace: workspace, line: issue.line) } label: { IssueRow(issue: issue) }
-                        } else { IssueRow(issue: issue) }
-                    }
-                }
-            }
+            if !others.isEmpty { Section("Warnings") { issues(others) }.headerProminence(.increased) }
             if !workspace.warnings.isEmpty {
-                Section("Left out") { ForEach(workspace.warnings, id: \.self) { Text($0).font(.footnote) } }
+                Section("Left out") { ForEach(workspace.warnings, id: \.self) { TileRow($0, nil, "minus.circle.fill", .gray) } }.headerProminence(.increased)
+            }
+        }
+        .moves(with: workspace.outcome)
+        .moves(with: workspace.clock?.steps.count)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { showsLog = true } label: { Label("Full log", systemImage: "doc.plaintext") }.disabled(workspace.log.isEmpty)
             }
         }
         .sheet(isPresented: $showsLog) { TextPage(title: "Log", text: workspace.log) }
+        .task(id: workspace.outcome) {
+            let folder = workspace.folder
+            version = await Task.detached(priority: .utility) { try? Project.read(folder).version }.value
+        }
+    }
+
+    private var title: String {
+        switch workspace.state {
+        case .working: return "Building"
+        case .failed: return workspace.failure
+        default: return "Build"
+        }
+    }
+
+    // MARK: Before a build
+
+    @ViewBuilder private var idle: some View {
+        Section {
+            card {
+                ProjectTile(folder: workspace.folder, side: 92)
+                VStack(spacing: 4) {
+                    Text(workspace.name).font(.title2.bold())
+                    Text(workspace.lastBuilt.map { "Built " + $0.formatted(.relative(presentation: .named)) } ?? "Not built yet").font(.subheadline).foregroundStyle(.secondary)
+                }
+                if app.sdk == .ready { WideButton("Build IPA", "hammer.fill", isMain: true, action: workspace.startBuild).keyboardShortcut("b") } else {
+                    Text("Xphone needs the iOS SDK before it can build.").font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    WideButton("Open Settings", "gearshape", isMain: true) { app.current = nil; app.showsSettings = true }
+                }
+            }
+        } footer: { Text("The IPA is unsigned. Sign it in your installer.") }
+        kind
+    }
+
+    private var kind: some View {
+        Section {
+            Picker("Kind", selection: .init(get: { workspace.isDebug }, set: { workspace.isDebug = $0 })) {
+                Text("Final").tag(false)
+                Text("Debug").tag(true)
+            }
+            .pickerStyle(.segmented).bareRow()
+        } footer: { if workspace.isDebug { Text("A debug build includes the code marked #if DEBUG and uses the project's Debug settings.") } }
+    }
+
+    // MARK: During a build
+
+    @ViewBuilder private var working: some View {
+        Section {
+            TimelineView(.periodic(from: Date(), by: 1)) { time in
+                VStack(spacing: 14) {
+                    ZStack {
+                        ProgressRing(part: workspace.part(at: time.date), width: 13)
+                        VStack(spacing: 2) {
+                            Text(BuildClock.text(workspace.clock?.seconds(at: time.date) ?? 0)).font(.system(size: 44, weight: .bold, design: .rounded)).monospacedDigit().minimumScaleFactor(0.6).lineLimit(1)
+                            if let usual = workspace.usualTime { Text("Last time \(BuildClock.text(usual))").font(.footnote).foregroundStyle(.secondary).minimumScaleFactor(0.6).lineLimit(1) }
+                        }
+                    }
+                    .padding(.horizontal, 4).frame(width: ring, height: ring)
+                    .accessibilityElement(children: .combine)
+                    if #available(iOS 26, *) { Text("You can leave Xphone. The build goes on.").font(.subheadline).foregroundStyle(.secondary) } else {
+                        Text("Keep Xphone open while it builds.").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 8)
+            }
+            .bareRow()
+        }
+        Section {
+            if let steps = workspace.clock?.steps {
+                ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                    let isNow = index == steps.count - 1
+                    HStack(spacing: 14) {
+                        if isNow { ProgressRing(part: nil).frame(width: 24, height: 24) } else {
+                            Image(systemName: "checkmark.circle.fill").font(.title3).foregroundStyle(.green).frame(minWidth: 24).accessibilityLabel("Done")
+                        }
+                        Text(step.name).fontWeight(isNow ? .semibold : .regular)
+                        Spacer()
+                        if !isNow { Text(BuildClock.text(step.seconds)).font(.subheadline).foregroundStyle(.secondary).monospacedDigit() }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            ForEach(Array(workspace.upcoming.enumerated()), id: \.offset) { _, step in
+                HStack(spacing: 14) {
+                    Image(systemName: "circle").font(.title3).foregroundStyle(.tertiary).frame(minWidth: 24).accessibilityHidden(true)
+                    Text(step).foregroundStyle(.secondary)
+                }
+            }
+        }
+        Section { WideButton("Stop", "stop.fill", action: workspace.stopBuild).bareRow() }
+    }
+
+    // MARK: After a build
+
+    @ViewBuilder private func built(_ ipa: URL) -> some View {
+        let size = (try? ipa.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
+        Section {
+            card {
+                ProjectTile(folder: workspace.folder, side: 92)
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(.white, .green).offset(x: 9, y: 9).jumps(with: workspace.lastBuilt)
+                    }
+                VStack(spacing: 4) {
+                    Text("\(workspace.name) is ready").font(.title2.bold()).multilineTextAlignment(.center)
+                    Text([version.map { "Version " + $0 }, size, "not signed"].compactMap { $0 }.joined(separator: ", ")).font(.subheadline).foregroundStyle(.secondary)
+                }
+                VStack(spacing: 10) {
+                    WideButton("Export IPA", "square.and.arrow.up", isMain: true) { app.sharing = .init(file: ipa) }
+                    WideButton("Build again", action: workspace.startBuild).keyboardShortcut("b")
+                }
+            }
+        }
+        kind
+        Section("After the build") {
+            Button(action: workspace.askToReport) { TileRow("Tell Claude", "Sends a report through GitHub", "paperplane.fill", .blue) }
+            Button { showsLog = true } label: { TileRow("Full log", workspace.clock.map { "The build took " + BuildClock.text($0.seconds()) }, "doc.plaintext.fill", .gray) }
+        }
+        .headerProminence(.increased)
+    }
+
+    @ViewBuilder private func failed(_ text: String) -> some View {
+        Section {
+            if errors.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    TileRow("The build stopped", workspace.clock.map { "After " + BuildClock.text($0.seconds()) }, "xmark.octagon.fill", .red)
+                    Text(text).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                }
+            } else { issues(errors) }
+        } footer: { if !errors.isEmpty, let clock = workspace.clock { Text("Stopped after \(BuildClock.text(clock.seconds())).") } }
+        Section {
+            VStack(spacing: 10) {
+                WideButton("Send to Claude", "paperplane.fill", isMain: true, action: workspace.askToReport).disabled(!workspace.canReport)
+                WideButton("Build again", action: workspace.startBuild).keyboardShortcut("b")
+            }
+            .bareRow()
+        }
+        if app.sdk != .ready { Section { Text("The iOS SDK is missing. Add it in Settings, on the first screen.").foregroundStyle(.secondary) } }
+    }
+
+    private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(spacing: 18, content: content).frame(maxWidth: .infinity).padding(.vertical, 12)
+    }
+
+    private func issues(_ list: [Diagnostic]) -> some View {
+        ForEach(Array(list.enumerated()), id: \.offset) { _, issue in
+            let file = URL(fileURLWithPath: issue.file)
+            if FileManager.default.fileExists(atPath: file.path), file.resolvingSymlinksInPath().path.hasPrefix(workspace.scope.root.path + "/") {
+                NavigationLink { EditorView(file, workspace: workspace, line: issue.line) } label: { IssueRow(issue: issue, scope: workspace.scope) }
+            } else { IssueRow(issue: issue, scope: nil) }
+        }
     }
 }
 
+/// A message from the compiler, and for errors the lines that it is about.
 private struct IssueRow: View {
-    let issue: Diagnostic
+    let issue: Diagnostic, scope: FileScope?
+    @State private var lines: [(number: Int, text: String)] = []
+
     var body: some View {
-        Label {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(issue.message).font(.footnote)
-                Text("\((issue.file as NSString).lastPathComponent), line \(issue.line)").font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                switch issue.severity {
+                case .error: Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red).accessibilityLabel("Error")
+                case .warning: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityLabel("Warning")
+                case .note: Image(systemName: "info.circle.fill").foregroundStyle(.secondary).accessibilityLabel("Note")
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(issue.message).font(.callout.weight(.semibold))
+                    Text("\((issue.file as NSString).lastPathComponent), line \(issue.line)").font(.subheadline).foregroundStyle(.secondary)
+                }
             }
-        } icon: {
-            switch issue.severity {
-            case .error: Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
-            case .warning: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
-            case .note: Image(systemName: "info.circle").foregroundStyle(.secondary)
+            if !lines.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(lines, id: \.number) { line in
+                        HStack(spacing: 10) {
+                            Text("\(line.number)").foregroundStyle(.secondary)
+                            Text(line.text).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(line.number == issue.line ? Color.red.opacity(0.14) : Color.clear)
+                    }
+                }
+                .font(.system(.footnote, design: .monospaced))
+                .background(Color.primary.opacity(0.05)).clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityHidden(true)
             }
+        }
+        .padding(.vertical, 4)
+        .task {
+            guard issue.severity == .error, let scope else { return }
+            let file = URL(fileURLWithPath: issue.file), line = issue.line
+            lines = await Task.detached(priority: .utility) {
+                let all = ((try? scope.text(of: file)) ?? "").components(separatedBy: "\n")
+                return [line - 1, line].filter { all.indices.contains($0 - 1) }.map { ($0, all[$0 - 1]) }
+            }.value
         }
     }
 }
@@ -348,13 +595,13 @@ struct TextPage: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { Text($0.element.isEmpty ? " " : $0.element) }
                 }
-                .font(.system(size: 11, design: .monospaced)).textSelection(.enabled).padding(8)
+                .font(.system(.caption, design: .monospaced)).textSelection(.enabled).padding()
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Copy") { UIPasteboard.general.string = text } }
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button { UIPasteboard.general.string = text } label: { Label("Copy", systemImage: "doc.on.doc") } }
+                ToolbarItem(placement: .confirmationAction) { DoneButton { dismiss() } }
             }
         }
     }
@@ -379,7 +626,18 @@ struct ProjectSettingsView: View {
 
     var body: some View {
         Form {
-            if let problem { Section { Text(problem).foregroundStyle(.red) } }
+            Section {
+                VStack(spacing: 12) {
+                    if let icon = project?.icon, let image = Live.picture(icon) {
+                        Image(uiImage: image).resizable().frame(width: 92, height: 92).clipShape(RoundedRectangle(cornerRadius: 21, style: .continuous)).accessibilityLabel("The app's icon")
+                    } else { ProjectTile(folder: workspace.folder, side: 92) }
+                    if project?.icon?.pathExtension == "icon" {
+                        Text("Made in Icon Composer. Xphone draws it flat, without the glass effect.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    } else { PhotosPicker("Change the icon", selection: $picked, matching: .images).font(.subheadline.weight(.semibold)) }
+                }
+                .frame(maxWidth: .infinity).bareRow()
+            }
+            if let problem { Section { Label(problem, systemImage: "exclamationmark.triangle.fill").ink(.red) } }
             if apps.count > 1 {
                 Section {
                     Picker("App to build", selection: .init(get: { chosen }, set: { choose($0) })) {
@@ -393,18 +651,10 @@ struct ProjectSettingsView: View {
                 field("Version", \.version)
                 field("Build", \.buildNumber)
                 field("Oldest iOS", \.deploymentTarget)
-                Button("Save", action: save).disabled(place == .none || values == nil || values == project.map(AppSettings.init))
+                if canSave { Button("Save", action: save).fontWeight(.semibold) }
             } footer: {
                 if place == .spec { Text("These settings are saved in project.yml. Everything else in that file stays as it is.") }
                 if place == .none { Text("This folder has no Xcode project, so its settings come from the folder's name.") }
-            }
-            Section("Icon") {
-                if let icon = project?.icon, let image = Live.picture(icon) {
-                    Image(uiImage: image).resizable().frame(width: 72, height: 72).clipShape(RoundedRectangle(cornerRadius: 16))
-                }
-                if project?.icon?.pathExtension == "icon" {
-                    Text("This icon was made in Icon Composer. Xphone draws it flat, without the glass effect.").font(.footnote).foregroundStyle(.secondary)
-                } else { PhotosPicker("Choose a picture", selection: $picked, matching: .images) }
             }
             if PackageStore.hasPackages(workspace.folder) {
                 Section {
@@ -435,6 +685,9 @@ struct ProjectSettingsView: View {
                 }
             }
         }
+        .navigationTitle("Project")
+        .navigationBarTitleDisplayMode(.large)
+        .moves(with: canSave)
         // Text that isn't saved yet stays when the person comes back.
         .onAppear { if values == nil || values == project.map(AppSettings.init) { load() } }
         .onChange(of: picked) { item in
@@ -445,6 +698,8 @@ struct ProjectSettingsView: View {
             }
         }
     }
+
+    private var canSave: Bool { place != .none && values != nil && values != project.map(AppSettings.init) }
 
     private func field(_ name: String, _ path: WritableKeyPath<AppSettings, String>) -> some View {
         LabeledContent(name) {

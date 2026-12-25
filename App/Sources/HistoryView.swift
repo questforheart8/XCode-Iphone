@@ -10,18 +10,15 @@ struct HistoryView: View {
 
     var body: some View {
         List {
-            if isLoading { ProgressView() }
-            if let note { Text(note).foregroundStyle(.secondary) }
+            if isLoading { ProgressView().frame(maxWidth: .infinity).bareRow() }
+            if let note { EmptyPage(title: "No history", symbol: "clock", text: note).bareRow() }
             ForEach(versions) { version in
                 NavigationLink { VersionView(workspace: workspace, version: version) } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(version.title).lineLimit(2)
-                        Text(version.author + (version.date.map { ", " + $0.formatted(.relative(presentation: .named)) } ?? "")).font(.caption).foregroundStyle(.secondary)
-                        if version.id == workspace.sync.syncedVersion { Label("This iPhone has this version", systemImage: "iphone").font(.caption) }
-                    }
+                    VersionRow(version: version, isHere: version.id == workspace.sync.syncedVersion)
                 }
             }
         }
+        .moves(with: versions)
         .navigationTitle("History")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
@@ -37,8 +34,18 @@ struct HistoryView: View {
     }
 }
 
+struct VersionRow: View {
+    let version: GitHubSync.Version, isHere: Bool
+    var body: some View {
+        HStack(spacing: 8) {
+            TileRow(version.title, version.author + (version.date.map { ", " + $0.formatted(.relative(presentation: .named)) } ?? ""), "clock.fill", .indigo)
+            if isHere { Chip("Here", .green) }
+        }
+    }
+}
+
 /// What one commit changed.
-private struct VersionView: View {
+struct VersionView: View {
     let workspace: Workspace, version: GitHubSync.Version
     @State private var files: [GitHubSync.FileChange] = []
     @State private var note: String?
@@ -47,15 +54,24 @@ private struct VersionView: View {
     var body: some View {
         List {
             Section { Text(version.message).textSelection(.enabled) }
-            if isLoading { ProgressView() }
+            if isLoading { ProgressView().frame(maxWidth: .infinity).bareRow() }
             if let note { Text(note).foregroundStyle(.secondary) }
             Section("Files") {
                 ForEach(files) { file in
                     NavigationLink { PatchView(file: file) } label: {
-                        Label(file.path, systemImage: ["added": "plus.circle", "removed": "minus.circle"][file.status] ?? "pencil.circle").font(.footnote)
+                        let url = URL(fileURLWithPath: file.path), look = FileLook(url, isFolder: false), folder = (file.path as NSString).deletingLastPathComponent
+                        HStack(spacing: 8) {
+                            TileRow(url.lastPathComponent, folder.isEmpty ? nil : folder, look.symbol, look.color)
+                            switch file.status {
+                            case "added": Chip("New", .green)
+                            case "removed": Chip("Deleted", .red)
+                            default: EmptyView()
+                            }
+                        }
                     }
                 }
             }
+            .headerProminence(.increased)
         }
         .navigationTitle(String(version.id.prefix(7)))
         .navigationBarTitleDisplayMode(.inline)
@@ -77,7 +93,7 @@ private struct PatchView: View {
                         .background(line.hasPrefix("+") ? Color.green.opacity(0.18) : line.hasPrefix("-") ? Color.red.opacity(0.18) : Color.clear)
                 }
             }
-            .font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(8)
+            .font(.system(.caption, design: .monospaced)).textSelection(.enabled).padding(8)
         }
         .navigationTitle((file.path as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)

@@ -16,13 +16,22 @@ struct DeskView: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    ProjectTile(folder: workspace.folder, side: 40)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(workspace.name).font(.headline).lineLimit(1)
+                        Text(workspace.sync.branch ?? "Only on this iPad").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 4).accessibilityElement(children: .combine)
                 List { FileTree(folder: workspace.scope.root, scope: workspace.scope, current: isRightActive ? right : left, open: show).id(refresh) }
                     .listStyle(.plain).scrollContentBackground(.hidden)
                 NavigationLink { FolderView(workspace: workspace, folder: workspace.folder) } label: { Label("Search, add and manage files", systemImage: "folder.badge.gearshape").font(.footnote) }
                     .glassButton().padding(8)
             }
-            .frame(width: 260)
-            .floating(in: RoundedRectangle(cornerRadius: 24))
+            .frame(width: 272)
+            .floating(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
             .padding(8)
             VStack(spacing: 0) {
                 tabs
@@ -33,6 +42,8 @@ struct DeskView: View {
         .onReceive(NotificationCenter.default.publisher(for: EditorDocument.reloadAll)) { _ in clean() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in clean() }
         .onAppear(perform: clean)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     /// On iOS 27.1 the system arranges the two editors, so that they also fit iPhones that fold.
@@ -71,11 +82,18 @@ struct DeskView: View {
     private func tab(_ file: URL) -> some View {
         let isCurrent = file == (isRightActive ? right : left)
         return HStack(spacing: 8) {
-            Button(file.lastPathComponent) { show(file) }.fontWeight(isCurrent ? .bold : .regular)
+            Button { show(file) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: FileLook(file, isFolder: false).symbol).foregroundStyle(FileLook(file, isFolder: false).color).accessibilityHidden(true)
+                    Text(file.lastPathComponent).fontWeight(isCurrent ? .semibold : .regular)
+                }
+            }
             Button { close(file) } label: { Image(systemName: "xmark") }.accessibilityLabel("Close \(file.lastPathComponent)")
         }
-        .font(.footnote).buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 8)
-        .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+        .font(.subheadline).buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 9)
+        .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
+        .background(isCurrent ? Color.primary.opacity(0.1) : Color.clear, in: Capsule())
+        .accessibilityElement(children: .contain)
         .floating(in: Capsule(), isInteractive: true)
     }
 
@@ -92,7 +110,7 @@ struct DeskView: View {
                 // Another file needs a new editor.
                 .id(file)
             } else {
-                Text("Choose a file on the left.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                EmptyPage(title: "No file open", symbol: "doc.text", text: "Choose a file on the left.").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: .infinity)
@@ -130,9 +148,16 @@ private struct FileTree: View {
     var body: some View {
         ForEach((try? scope.children(of: folder)) ?? [], id: \.self) { item in
             if scope.isFolder(item) { Branch(folder: item, scope: scope, current: current, open: open) } else {
-                Button { open(item) } label: { Label(item.lastPathComponent, systemImage: "doc").font(.footnote).fontWeight(item == current ? .bold : .regular) }
+                let look = FileLook(item, isFolder: false)
+                Button { open(item) } label: { name(look).fontWeight(item == current ? .semibold : .regular) }
+                    .listRowBackground(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(item == current ? 0.1 : 0)))
+                    .accessibilityAddTraits(item == current ? .isSelected : [])
             }
         }
+    }
+
+    private func name(_ look: FileLook) -> some View {
+        Label { Text(look.title).foregroundStyle(Color.primary) } icon: { Image(systemName: look.symbol).foregroundStyle(look.color) }.font(.subheadline)
     }
 
     /// Reads a folder only once it is opened, so big projects stay quick. Remembers which are open.
@@ -149,7 +174,10 @@ private struct FileTree: View {
         var body: some View {
             DisclosureGroup(isExpanded: $isOpen) {
                 if isOpen { FileTree(folder: folder, scope: scope, current: current, open: open) }
-            } label: { Label(folder.lastPathComponent, systemImage: "folder").font(.footnote) }
+            } label: {
+                let look = FileLook(folder, isFolder: true)
+                Label { Text(look.title) } icon: { Image(systemName: look.symbol).foregroundStyle(look.color) }.font(.subheadline)
+            }
         }
     }
 }

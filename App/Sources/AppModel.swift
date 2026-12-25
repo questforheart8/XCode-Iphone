@@ -21,9 +21,19 @@ final class AppModel: ObservableObject {
     @Published var notice: Notice?
     @Published var sharing: Export?
     @Published var report: ReportRequest?
+    @Published var showsSettings = false
+    /// The projects with new code on GitHub, as far as Xphone has looked.
+    @Published private(set) var news: Set<URL> = []
     @Published var current: URL? {
-        didSet { if current == nil { workspaces.values.forEach { $0.stopFollowing() } } }
+        didSet {
+            if let current { latest = current.lastPathComponent } else { workspaces.values.forEach { $0.stopFollowing() } }
+        }
     }
+    /// The project that was open last, which gets the big card.
+    @Published private(set) var latest = UserDefaults.standard.string(forKey: "latest") {
+        didSet { UserDefaults.standard.set(latest, forKey: "latest") }
+    }
+    var latestProject: URL? { projects.first { $0.lastPathComponent == latest } }
 
     private(set) var token: String?
     private var workspaces: [String: Workspace] = [:]
@@ -74,6 +84,27 @@ final class AppModel: ObservableObject {
         let new = Workspace(folder: folder, app: self)
         workspaces[key] = new
         return new
+    }
+
+    private var icons: [URL: (UIImage?, Date)] = [:]
+
+    /// A project's app icon. Kept for a while, because the whole project must be read to find it.
+    func icon(of folder: URL) async -> UIImage? {
+        if let (icon, date) = icons[folder], date.timeIntervalSinceNow > -60 { return icon }
+        let icon = await Task.detached(priority: .utility) { (try? Project.read(folder))?.icon.flatMap(Live.picture) }.value
+        icons[folder] = (icon, Date())
+        return icon
+    }
+
+    /// Asks GitHub about each project. Without a token, GitHub answers too few questions in an hour for this.
+    func lookForNews() async {
+        guard hasToken else { return news = [] }
+        var found: Set<URL> = []
+        for folder in projects {
+            let sync = gitHub(at: folder)
+            if sync.repository != nil, (try? await sync.hasNews()) == true { found.insert(folder) }
+        }
+        news = found
     }
 
     /// A folder name that isn't taken.

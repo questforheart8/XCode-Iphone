@@ -13,21 +13,24 @@ struct CatalogView: View {
     @State private var isPicking = false
     @State private var isImporting = false
     @State private var isNaming = false
+    @State private var showsFiles = false
     @State private var name = ""
     /// Thumbnails are drawn again when something changed.
     @State private var refresh = UUID()
+    @State private var isLoaded = false
+    @Namespace private var space
 
     static let types: [UTType] = [.png, .jpeg, .heic, .webP, .pdf, .svg]
     private var editor: CatalogEditor { CatalogEditor(folder) }
 
     var body: some View {
         ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 16)], spacing: 20) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 14)], spacing: 22) {
                 ForEach(items) { item in
-                    NavigationLink { CatalogItemView(workspace: workspace, editor: editor, item: item) } label: {
-                        VStack(spacing: 6) {
-                            CatalogThumbnail(editor: editor, item: item, isDark: false).frame(width: 88, height: 88)
-                            Text(item.name).font(.caption).lineLimit(1)
+                    NavigationLink { CatalogItemView(workspace: workspace, editor: editor, item: item).zooms(from: item.name, in: space) } label: {
+                        VStack(spacing: 8) {
+                            CatalogThumbnail(editor: editor, item: item, isDark: false).aspectRatio(1, contentMode: .fit).zoomSource(item.name, in: space)
+                            Text(item.name).font(.subheadline).lineLimit(1)
                         }
                     }
                     .buttonStyle(.plain)
@@ -38,8 +41,7 @@ struct CatalogView: View {
             }
             .id(refresh)
             .padding()
-            if items.isEmpty { Text("Add a picture or a colour with the plus button.").foregroundStyle(.secondary).padding() }
-            NavigationLink("Show the catalog's files") { FolderView(workspace: workspace, folder: folder) }.font(.footnote).padding()
+            if items.isEmpty, isLoaded { EmptyPage(title: "No pictures yet", symbol: "photo.on.rectangle.angled", text: "Add a picture or a colour with the plus button.").padding(.top, 60) }
         }
         .navigationTitle(folder.deletingPathExtension().lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
@@ -49,9 +51,13 @@ struct CatalogView: View {
                     Button { isPicking = true } label: { Label("Picture from Photos", systemImage: "photo.on.rectangle") }
                     Button { isImporting = true } label: { Label("Pictures from Files", systemImage: "folder") }
                     Button { name = "NewColor"; isNaming = true } label: { Label("Colour", systemImage: "paintpalette") }
+                    Divider()
+                    Button { showsFiles = true } label: { Label("Show the catalog's files", systemImage: "folder") }
                 } label: { Label("Add", systemImage: "plus") }
             }
         }
+        .sheet(isPresented: $showsFiles, onDismiss: reload) { CatalogFiles(workspace: workspace, folder: folder).environmentObject(app) }
+        .moves(with: items.map(\.name))
         .onAppear(perform: reload)
         .onReceive(NotificationCenter.default.publisher(for: EditorDocument.reloadAll)) { _ in reload() }
         .photosPicker(isPresented: $isPicking, selection: $picked, matching: .images)
@@ -74,6 +80,7 @@ struct CatalogView: View {
 
     private func reload() {
         items = (try? editor.items()) ?? []
+        isLoaded = true
         refresh = UUID()
     }
 
@@ -89,23 +96,35 @@ struct CatalogView: View {
     }
 }
 
-/// A picture or a colour on a checked or plain background.
+/// The catalog as ordinary files, on a page of its own.
+private struct CatalogFiles: View {
+    let workspace: Workspace, folder: URL
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            FolderView(workspace: workspace, folder: folder).toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+        }
+    }
+}
+
+/// A picture or a colour on a plain background.
 struct CatalogThumbnail: View {
     let editor: CatalogEditor, item: CatalogEditor.Item, isDark: Bool
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16)
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         Group {
             if item.kind == .color {
                 let color = editor.color(of: item)
                 if let shade = isDark ? color?.dark ?? color?.light : color?.light { shape.fill(Color(shade)) } else { missing }
             } else if let file = editor.picture(of: item, isDark: isDark) ?? (isDark ? editor.picture(of: item, isDark: false) : nil), let image = Live.picture(file) {
-                Image(uiImage: image).resizable().scaledToFit().padding(8)
+                Image(uiImage: image).resizable().scaledToFit().padding(12)
             } else { missing }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(isDark ? Color.black : Color.gray.opacity(0.12), in: shape)
         .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.08)))
     }
 
     private var missing: some View { Image(systemName: "questionmark").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }

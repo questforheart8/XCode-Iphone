@@ -181,6 +181,16 @@ final class CompilerService: @unchecked Sendable {
         }
     }
 
+    /// How much room the SDK takes, in bytes.
+    func sdkSize() async -> Int64 {
+        await Task.detached(priority: .utility) {
+            let files = FileManager.default.enumerator(at: Self.support.appendingPathComponent("SDK"), includingPropertiesForKeys: [.totalFileAllocatedSizeKey])
+            var size: Int64 = 0
+            while let file = files?.nextObject() as? URL { size += Int64((try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0) }
+            return size
+        }.value
+    }
+
     func removeSDK() async throws { try await run { try self.store.remove() } }
 
     func build(_ folder: URL, name: String, debug: Bool, keepsLog: Bool, stop: StopFlag,

@@ -9,6 +9,8 @@ struct GitHubView: View {
     @State private var branches: [GitHubSync.Branch] = []
     @State private var changes = GitHubSync.Changes()
     @State private var hasNews = false
+    /// Commits on GitHub that this iPhone doesn't have.
+    @State private var waiting: [GitHubSync.Version] = []
     @State private var busy: String?
     @State private var message = ""
     @State private var newBranch = ""
@@ -22,11 +24,18 @@ struct GitHubView: View {
 
     var body: some View {
         Form {
-            if let busy { Section { HStack { ProgressView().padding(.trailing, 6); Text(busy) } } }
-            if let note { Section { Text(note).font(.footnote).textSelection(.enabled) } }
+            if let busy { Section { HStack(spacing: 14) { ProgressView(); Text(busy) } } }
+            if let note { Section { Label(note, systemImage: "info.circle.fill").font(.subheadline).textSelection(.enabled) } }
             if repository == nil { connect } else { connected }
         }
         .disabled(busy != nil)
+        .moves(with: busy)
+        .moves(with: changes)
+        .moves(with: waiting)
+        .navigationTitle("GitHub")
+        .navigationBarTitleDisplayMode(.large)
+        .subtitle(repository ?? "")
+        .modifier(BranchBar(isShown: repository != nil) { branchMenu })
         .onAppear(perform: refresh)
         .onReceive(NotificationCenter.default.publisher(for: EditorDocument.reloadAll)) { _ in refresh() }
         .task { await loadBranches() }
@@ -53,67 +62,98 @@ struct GitHubView: View {
         }
     }
 
-    private var connect: some View {
+    @ViewBuilder private var connect: some View {
         Section {
-            TextField("owner/name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-            Button("Connect") {
+            VStack(spacing: 12) {
+                IconTile("arrow.triangle.branch", .indigo, side: 72)
+                Text("Work on it with Claude").font(.title2.bold()).multilineTextAlignment(.center)
+                Text("Claude Code changes the code on GitHub. Xphone gets it and builds it here.").font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 8).bareRow()
+        }
+        Section {
+            TextField("owner/name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).submitLabel(.done)
+            Link("Make an empty repository on GitHub", destination: URL(string: "https://github.com/new")!)
+        } footer: { Text("Make the repository with a README, because an empty one has no branch to connect to.") }
+        Section {
+            WideButton("Connect", isMain: true) {
                 run("Connecting") {
                     try await sync.connect(to: name)
                     note = "Connected. Get the code, then send yours."
                 }
             }
-            .disabled(name.isEmpty)
-            Link("Make an empty repository on GitHub", destination: URL(string: "https://github.com/new")!)
-        } header: { Text("Connect to GitHub") } footer: {
-            Text("Make the repository with a README, because an empty one has no branch to connect to. Claude Code works on the repository, and Xphone gets the code and builds it here.")
+            .disabled(name.isEmpty).bareRow()
         }
     }
 
     @ViewBuilder private var connected: some View {
         Section {
-            LabeledContent("Repository", value: repository ?? "")
-            Picker("Branch", selection: .init(get: { branch }, set: { new in run("Changing to \(new)") { try await sync.switchBranch(to: new) } })) {
-                if !branches.contains(where: { $0.name == branch }) { Text(branch).tag(branch) }
-                ForEach(branches) { item in
-                    Text(item.name + (item.changed.map { ", " + $0.formatted(.relative(presentation: .named)) } ?? "")).tag(item.name)
-                }
+            VStack(alignment: .leading, spacing: 16) {
+                TileRow(title: hasNews ? newsTitle : "Up to date", detail: "On the branch \(branch)") { IconTile(hasNews ? "arrow.down" : "checkmark", .indigo, side: 46) }
+                if hasNews { WideButton("Get and build", "hammer.fill", isMain: true) { pull(.ask, thenBuild: true) } }
+                WideButton(hasNews ? "Only get the code" : "Get and build", hasNews ? nil : "hammer.fill") { pull(.ask, thenBuild: !hasNews) }
             }
-            Menu("More") {
-                Button("New branch") { newBranch = ""; isNamingBranch = true }
-                Menu("Merge into this branch") {
-                    ForEach(branches.filter { $0.name != branch && $0.name != GitHubSync.reportBranch }) { item in
-                        Button(item.name) { run("Merging") { _ = try await sync.merge(item.name) } }
-                    }
-                }
-                if let link = pullRequestPage { Link("Open a pull request", destination: link) }
-            }
-            NavigationLink("History") { HistoryView(workspace: workspace) }
-        }
-        Section {
-            Button { pull(.ask) } label: { Label(hasNews ? "Get the new code" : "Get code", systemImage: "arrow.down.circle") }
-            Button { pull(.ask, thenBuild: true) } label: { Label("Get code and build", systemImage: "hammer") }
+            .padding(.vertical, 6)
             Toggle("Get new code and build by itself", isOn: .init(get: { workspace.followsGitHub }, set: { workspace.followsGitHub = $0 }))
-        } header: { Text(hasNews ? "From GitHub: new code is waiting" : "From GitHub") } footer: { Text("By itself works while this project is open, and only when you have no unsent changes.") }
-        Section("Your changes") {
-            if changes.isEmpty { Text("None").foregroundStyle(.secondary) } else {
-                ForEach(changes.added, id: \.self) { row($0, "plus.circle") }
-                ForEach(changes.changed, id: \.self) { row($0, "pencil.circle") }
-                ForEach(changes.deleted, id: \.self) { row($0, "minus.circle") }
-                TextField("What changed", text: $message)
-                Button { let text = message; run("Sending") { try await sync.push(message: text); message = "" } } label: { Label("Send to GitHub", systemImage: "arrow.up.circle") }
-                    .disabled(message.isEmpty || !app.hasToken)
-                if !app.hasToken { Text("Add a GitHub token in Settings first.").font(.footnote).foregroundStyle(.secondary) }
+        } footer: { Text("By itself works while this project is open, and only when you have no unsent changes.") }
+        Section {
+            if changes.isEmpty { Text("Nothing to send").foregroundStyle(.secondary) } else {
+                ForEach(changes.added, id: \.self) { row($0, "New", .green) }
+                ForEach(changes.changed, id: \.self) { row($0, "Edited", .orange) }
+                ForEach(changes.deleted, id: \.self) { row($0, "Deleted", .red) }
+                HStack(spacing: 10) {
+                    TextField("What did you change?", text: $message).submitLabel(.done)
+                    Button { let text = message; run("Sending") { try await sync.push(message: text); message = "" } } label: {
+                        Image(systemName: "arrow.up").fontWeight(.bold).frame(width: 22, height: 22)
+                    }
+                    .glassButton(isMain: true).buttonBorderShape(.circle).disabled(message.isEmpty || !app.hasToken).accessibilityLabel("Send to GitHub")
+                }
             }
+        } header: { Text("Your changes") } footer: { if !changes.isEmpty, !app.hasToken { Text("Add a GitHub token in Settings first.") } }
+            .headerProminence(.increased)
+        if !waiting.isEmpty {
+            Section("Not here yet") {
+                ForEach(waiting.prefix(5)) { version in NavigationLink { VersionView(workspace: workspace, version: version) } label: { VersionRow(version: version, isHere: false) } }
+            }
+            .headerProminence(.increased)
         }
         Section {
-            Button(action: askClaude) { Label("Open Claude Code", systemImage: "sparkles") }
-            Button(action: workspace.askToReport) { Label("Send the last build's report", systemImage: "paperplane") }.disabled(!workspace.canReport)
-        } header: { Text("Claude") } footer: { Text("Ask Claude Code to work on this repository and branch. When it pushes, get the code here.") }
+            Button(action: askClaude) { TileRow("Open Claude Code", "With this repository and branch filled in", "sparkles", .orange) }
+            Button(action: workspace.askToReport) { TileRow("Send the last build's report", workspace.canReport ? nil : "Build the project first", "paperplane.fill", .blue) }.disabled(!workspace.canReport)
+        } header: { Text("Claude") } footer: { Text("When Claude pushes its work, get the code here.") }
+            .headerProminence(.increased)
+        Section { NavigationLink { HistoryView(workspace: workspace) } label: { TileRow("History", nil, "clock.fill", .gray) } }
     }
 
-    private func row(_ path: String, _ picture: String) -> some View {
-        NavigationLink { ChangeView(workspace: workspace, path: path, isNew: changes.added.contains(path)) } label: {
-            Label(path, systemImage: picture).font(.footnote)
+    private var newsTitle: String {
+        guard !waiting.isEmpty else { return "New code is waiting" }
+        let count = waiting.count == 1 ? "1 new commit" : "\(waiting.count) new commits", authors = Set(waiting.map(\.author))
+        return authors.count == 1 ? count + " from " + (authors.first ?? "") : count
+    }
+
+    @ViewBuilder private var branchMenu: some View {
+        Picker("Branch", selection: .init(get: { branch }, set: { new in run("Changing to \(new)") { try await sync.switchBranch(to: new) } })) {
+            if !branches.contains(where: { $0.name == branch }) { Text(branch).tag(branch) }
+            ForEach(branches) { item in
+                Text(item.name + (item.changed.map { ", " + $0.formatted(.relative(presentation: .named)) } ?? "")).tag(item.name)
+            }
+        }
+        Button { newBranch = ""; isNamingBranch = true } label: { Label("New branch", systemImage: "plus") }
+        Menu("Merge into this branch") {
+            ForEach(branches.filter { $0.name != branch && $0.name != GitHubSync.reportBranch }) { item in
+                Button(item.name) { run("Merging") { _ = try await sync.merge(item.name) } }
+            }
+        }
+        if let link = pullRequestPage { Link("Open a pull request", destination: link) }
+    }
+
+    private func row(_ path: String, _ word: String, _ color: Color) -> some View {
+        let url = URL(fileURLWithPath: path), look = FileLook(url, isFolder: false), folder = (path as NSString).deletingLastPathComponent
+        return NavigationLink { ChangeView(workspace: workspace, path: path, isNew: changes.added.contains(path)) } label: {
+            HStack(spacing: 8) {
+                TileRow(url.lastPathComponent, folder.isEmpty ? nil : folder, look.symbol, look.color)
+                Chip(word, color)
+            }
         }
     }
 
@@ -139,6 +179,9 @@ struct GitHubView: View {
         guard repository != nil else { return }
         branches = (try? await sync.recentBranches().filter { $0.name != GitHubSync.reportBranch }) ?? branches
         hasNews = (try? await sync.hasNews()) ?? false
+        guard hasNews, let here = sync.syncedVersion, let all = try? await sync.history() else { return waiting = [] }
+        // Without the commit that this iPhone has, the number of new ones isn't known.
+        waiting = all.firstIndex { $0.id == here }.map { Array(all[..<$0]) } ?? []
     }
 
     private func run(_ title: String, _ work: @escaping () async throws -> Void) {
@@ -164,6 +207,19 @@ struct GitHubView: View {
         let request = "Work on the iOS app in \(repository ?? ""), branch \(branch). Xphone builds it on an iPhone with Swift 6.3.2 and the iOS 26.5 SDK. "
             + "Swift macros other than @Observable, @Entry and #Preview don't work there, and neither do storyboards and build scripts. Push your changes to that branch. My task: "
         UIApplication.shared.open(GitHubSync.claudePage(for: request))
+    }
+}
+
+/// The branch and what can be done with it, at the top of the page.
+private struct BranchBar<Items: View>: ViewModifier {
+    let isShown: Bool
+    @ViewBuilder let items: () -> Items
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if isShown { Menu { items() } label: { Label("Branches", systemImage: "arrow.triangle.branch") } }
+            }
+        }
     }
 }
 
@@ -239,7 +295,7 @@ struct ChangeView: View {
             Text(mark).foregroundStyle(.secondary)
             Text(line.text.isEmpty ? " " : line.text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
         }
-        .font(.system(size: 12, design: .monospaced))
+        .font(.system(.caption, design: .monospaced))
         .padding(.horizontal, 6)
         .background(color.opacity(0.18))
         .accessibilityElement(children: .combine)
@@ -309,17 +365,17 @@ struct ReportView: View {
 
     @ViewBuilder private var form: some View {
         Section {
-            if let repository = sync.repository { LabeledContent("To", value: repository) } else { Text("Connect this project to GitHub first.") }
+            if let repository = sync.repository { TileRow("Report for Claude", repository, "paperplane.fill", .blue) } else { Text("Connect this project to GitHub first.") }
             if isPublic == true {
-                Label("This repository is public. Anyone can read the report and the log.", systemImage: "eye").foregroundStyle(.orange)
+                Label("This repository is public. Anyone can read the report and the log.", systemImage: "eye").ink(.orange)
             } else if isPublic == nil, sync.repository != nil {
                 Label("Xphone couldn't check whether this repository is public.", systemImage: "questionmark.circle").foregroundStyle(.secondary)
             }
             if !app.hasToken { Text("Add a GitHub token in Settings first.") }
-            if let problem { Text(problem).foregroundStyle(.red) }
+            if let problem { Text(problem).ink(.red) }
             if isBusy { ProgressView("Sending") }
         } footer: { Text("It goes to the branch \(GitHubSync.reportBranch), and to this branch's open pull request if there is one. Your code isn't changed.") }
-        Section("Report, which you can edit") { TextEditor(text: $text).font(.system(size: 12, design: .monospaced)).frame(minHeight: 260) }
+        Section("Report, which you can edit") { TextEditor(text: $text).font(.system(.caption, design: .monospaced)).frame(minHeight: 260) }
         Section {
             Button("Read the log (\(log.count) characters)") { showsLog = true }.disabled(log.isEmpty)
             if !log.isEmpty { Button("Leave the log out", role: .destructive) { log = "" } }
@@ -329,9 +385,9 @@ struct ReportView: View {
     @ViewBuilder private func done(_ sent: GitHubSync.SentReport) -> some View {
         Section {
             if let number = sent.pullRequest {
-                Label("On pull request \(number)", systemImage: "checkmark.circle.fill")
+                TileRow("On pull request \(number)", sync.repository, "checkmark", .green)
                 Text("If Claude is watching that pull request, it can start by itself.").font(.footnote)
-            } else { Label("On the branch \(GitHubSync.reportBranch)", systemImage: "checkmark.circle.fill") }
+            } else { TileRow("On the branch \(GitHubSync.reportBranch)", sync.repository, "checkmark", .green) }
             if let problem = sent.problem { Text(problem).font(.footnote) }
             Link("See it on GitHub", destination: sent.page)
         }

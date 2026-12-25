@@ -11,6 +11,8 @@ final class Workspace: ObservableObject, Identifiable {
         let text: String
         var errorDescription: String? { text }
     }
+    /// What the project remembers about its last good build.
+    private struct LastBuild: Codable { let clock: BuildClock, date: Date }
     private struct Options: Codable {
         var keepsLog = false, followsGitHub = false
         /// Optional, because choices saved by earlier versions don't have it.
@@ -26,6 +28,10 @@ final class Workspace: ObservableObject, Identifiable {
     /// Parts of the project that the app will be missing.
     @Published private(set) var warnings: [String] = []
     @Published private(set) var log = ""
+    @Published private(set) var clock: BuildClock?
+    /// Set by a screen without tabs to show the Build tab.
+    @Published var wantsBuildPage = false
+    @Published private var last: LastBuild?
     @Published var completion = CompletionIndex()
     /// Makes the built app save its messages, and Xphone fetch new code by itself.
     @Published private var options: Options
@@ -43,6 +49,17 @@ final class Workspace: ObservableObject, Identifiable {
         }
     }
     /// Whether there is a build to tell about.
+    var lastBuilt: Date? { last?.date }
+    /// How far the build is, going by the last one.
+    func part(at now: Date) -> Double? { clock?.part(comparedWith: last?.clock, at: now) }
+    var upcoming: [String] { clock?.upcoming(after: last?.clock) ?? [] }
+    /// How long the last good build took.
+    var usualTime: Double? { last?.clock.seconds() }
+    /// The failed build in a few words.
+    var failure: String {
+        let errors = issues.filter { $0.severity == .error }.count
+        return errors == 0 ? "The build failed" : errors == 1 ? "1 error" : "\(errors) errors"
+    }
     var hasNews: Bool { isBuilding || outcome != nil }
     var canReport: Bool { hasBuilt && !isBuilding }
     var keepsLog: Bool {
@@ -62,6 +79,18 @@ final class Workspace: ObservableObject, Identifiable {
         (self.folder, self.app) = (folder, app)
         let file = folder.appendingPathComponent(".xphone/options.json")
         options = (try? JSONDecoder().decode(Options.self, from: Data(contentsOf: file))) ?? Options()
+        last = try? JSONDecoder().decode(LastBuild.self, from: Data(contentsOf: buildFile))
+    }
+
+    private var buildFile: URL { folder.appendingPathComponent(".xphone/build.json") }
+
+    private func rememberBuild() {
+        clock?.finish()
+        guard let clock else { return }
+        last = LastBuild(clock: clock, date: Date())
+        // Only the times are lost if this fails.
+        try? FileManager.default.createDirectory(at: buildFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(last).write(to: buildFile, options: .atomic)
     }
 
     private func saveOptions() {
@@ -84,6 +113,7 @@ final class Workspace: ObservableObject, Identifiable {
         let stop = StopFlag()
         self.stop = stop
         state = .working("Starting")
+        clock = BuildClock()
         (issues, warnings, log, lastError) = ([], [], "", nil)
         // Text that is still being typed must be part of the build.
         NotificationCenter.default.post(name: EditorDocument.saveAll, object: nil)
@@ -101,9 +131,11 @@ final class Workspace: ObservableObject, Identifiable {
                 return output.ipa
             }
             hasBuilt = true
+            rememberBuild()
             state = .built(ipa)
             return ipa
         } catch is CancellationError {
+            clock = nil
             state = .idle
             throw CancellationError()
         } catch {
@@ -114,6 +146,7 @@ final class Workspace: ObservableObject, Identifiable {
     private func report(_ step: String) {
         guard isBuilding else { return }
         state = .working(step)
+        clock?.begin(step)
         BackgroundWork.shared.note(step)
     }
 
@@ -121,7 +154,8 @@ final class Workspace: ObservableObject, Identifiable {
     func updatePackages() async throws -> String {
         guard !isBuilding else { throw Problem(text: "Wait until the build is done.") }
         state = .working("Looking for new versions")
-        defer { state = .idle }
+        clock = BuildClock()
+        defer { (state, clock) = (.idle, nil) }
         let hasNew = try await PackageStore(project: folder, token: app.token, http: Live.http).download(for: folder, newest: true) { step in
             Task { @MainActor in self.report(step) }
         }
@@ -130,6 +164,7 @@ final class Workspace: ObservableObject, Identifiable {
 
     private func remember(_ error: Error) -> Error {
         (lastError, hasBuilt) = (error, true)
+        clock?.finish()
         switch error as? BuildError {
         case .compileFailed(let list, let text)?: (issues, log) = (list, text)
         case .linkFailed(_, let text)?: log = text

@@ -12,11 +12,12 @@ struct PlistView: View {
         Group {
             if let value {
                 Form {
-                    if let problem { Section { Text(problem).foregroundStyle(.red) } }
+                    if let problem { Section { Text(problem).ink(.red) } }
                     PlistGroup(value: .init(get: { value }, set: save))
-                    Section { NavigationLink("Edit as text") { EditorView(url, workspace: workspace) } }
+                    Section { NavigationLink { EditorView(url, workspace: workspace) } label: { TileRow("Edit as text", nil, "chevron.left.forwardslash.chevron.right", .gray) } }
                 }
                 .navigationTitle(url.lastPathComponent)
+                .subtitle(workspace.name)
                 .navigationBarTitleDisplayMode(.inline)
             } else if problem != nil {
                 // Something else than a list of named values, or a file with a mistake in it.
@@ -51,16 +52,17 @@ private struct PlistGroup: View {
     var body: some View {
         switch value {
         case .group(let group):
+            if group.isEmpty { Section { Text("Nothing in here yet.").foregroundStyle(.secondary) } }
             Section {
                 ForEach(group.keys.sorted(), id: \.self) { key in
                     PlistRow(name: key, value: .init(get: { group[key] ?? .text("") }, set: { set(key, $0) }))
                         .swipeActions { Button("Delete") { set(key, nil) }.tint(.red) }
                 }
             }
-            Section("Add a value") {
+            Section {
                 TextField("Key", text: $newKey).textInputAutocapitalization(.never).autocorrectionDisabled()
                 kinds { set(newKey, $0); newKey = "" }.disabled(newKey.isEmpty || group[newKey] != nil)
-            }
+            } header: { Text("Add a value") } footer: { if group[newKey] != nil { Text("There is a value with this key already.") } }
         case .list(let items):
             Section {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
@@ -74,7 +76,7 @@ private struct PlistGroup: View {
     }
 
     private func kinds(_ add: @escaping (PlistValue) -> Void) -> some View {
-        Menu("Add") { ForEach(PlistValue.kinds, id: \.name) { kind in Button(kind.name) { add(kind.empty) } } }
+        Menu { ForEach(PlistValue.kinds, id: \.name) { kind in Button(kind.name) { add(kind.empty) } } } label: { Label("Add", systemImage: "plus.circle.fill") }
     }
 
     private func set(_ key: String, _ new: PlistValue?) {
