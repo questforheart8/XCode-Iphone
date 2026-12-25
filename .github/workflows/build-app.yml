@@ -52,5 +52,9 @@ jobs:
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with: { name: swift-folder }
       - run: mkdir -p .toolchain && tar -xzf swift.tar.gz -C .toolchain
-      - run: brew install lld
-      - run: scripts/check-sdk.sh "$(brew --prefix lld)/bin/ld64.lld"
+      # Homebrew builds LLD from source on Intel Macs, which takes hours.
+      - run: |
+          curl -fsSL --retry 3 -o micromamba https://github.com/mamba-org/micromamba-releases/releases/download/2.8.1-0/micromamba-osx-64
+          echo "b2bd613791c0a524883d7cb66505d630bf15badd1f492bc93ba78550a3a1a94b  micromamba" | shasum -a 256 -c -
+          chmod +x micromamba && ./micromamba create -y -q -p "$PWD/.toolchain/lld" -c conda-forge lld=21.1.8
+      - run: scripts/check-sdk.sh "$PWD/.toolchain/lld/bin/ld64.lld"
