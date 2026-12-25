@@ -56,9 +56,14 @@ enum Live {
         var system = utsname()
         uname(&system)
         let model = withUnsafeBytes(of: &system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        return .init(device: "iOS \(UIDevice.current.systemVersion), \(model), Xphone \(app)")
+        return .init(device: "iOS \(UIDevice.current.systemVersion), \(model), Xphone \(version)")
     }
+
+    /// Such as "1.0 (2612252310)". The number is the time of the code's last change.
+    static let version = ["CFBundleShortVersionString", "CFBundleVersion"].enumerated().map { index, key in
+        let text = Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "?"
+        return index == 0 ? text : "(\(text))"
+    }.joined(separator: " ")
 
     /// A PDF's first page as a PNG at some scale, or another picture as a PNG in its own size.
     static func draw(_ file: URL, _ scale: Int?) -> Data? {

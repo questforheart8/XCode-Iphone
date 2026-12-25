@@ -20,4 +20,4 @@ workflows:
       xcode: 26.5
     scripts:
       - name: Prepare the SDK and build the examples
-        script: scripts/check-sdk.sh engine
+        script: DEVELOPER_DIR=$(xcode-select -p) QUICK=1 scripts/check-sdk.sh engine

@@ -15,7 +15,7 @@ SDK=$(xcrun --sdk iphoneos --show-sdk-version); FLAGS='$(inherited)'
 [ "$(printf '%s\n' 27.1 "$SDK" | sort -V | head -1)" != 27.1 ] || FLAGS+=' SDK27'
 echo "iOS SDK $SDK"
 xcodebuild -project App/Xphone.xcodeproj -scheme Xphone -configuration Release \
-  -destination 'generic/platform=iOS' -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$FLAGS" build
+  -destination 'generic/platform=iOS' -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO "CURRENT_PROJECT_VERSION=$(TZ=UTC git log -1 --format=%cd --date=format-local:%y%m%d%H%M)" "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$FLAGS" build
 APP=.build/xcode/Build/Products/Release-iphoneos/Xphone.app
 for part in Xphone Assets.car Frameworks/libXToolCompilerEngine.dylib swift/shims/module.modulemap swift/clang/include/stddef.h \
   swift/iphoneos/Swift.swiftmodule/arm64-apple-ios.swiftmodule Licenses.txt NOTICE.md; do

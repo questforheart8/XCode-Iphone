@@ -20,7 +20,7 @@ public struct SDKStore {
         self.swiftResources = swiftResources
     }
 
-    public enum Status: Equatable, Sendable { case missing, needsPreparing, ready }
+    public enum Status: Equatable, Sendable { case missing, incomplete, needsPreparing, ready }
 
     private var sdk: URL { root.appendingPathComponent("iPhoneOS.sdk") }
     private var marker: URL { root.appendingPathComponent("prepared.txt") }
@@ -30,8 +30,26 @@ public struct SDKStore {
 
     public var status: Status {
         guard fm.fileExists(atPath: sdk.appendingPathComponent("SDKSettings.json").path) else { return .missing }
+        guard Self.missingParts(in: root).isEmpty else { return .incomplete }
         return (try? String(contentsOf: marker, encoding: .utf8)) == markerText ? .ready : .needsPreparing
     }
+
+    /// The parts of the SDK that every app needs but that aren't there, or are empty.
+    static func missingParts(in root: URL) -> [String] {
+        let fm = FileManager.default
+        func isFilled(_ place: URL) -> Bool {
+            var isFolder: ObjCBool = false
+            guard fm.fileExists(atPath: place.path, isDirectory: &isFolder) else { return false }
+            if isFolder.boolValue { return (try? fm.contentsOfDirectory(atPath: place.path))?.isEmpty == false }
+            return ((try? fm.attributesOfItem(atPath: place.resolvingSymlinksInPath().path))?[.size] as? NSNumber)?.intValue ?? 0 > 0
+        }
+        return neededParts.filter { !isFilled(root.appendingPathComponent($0)) }.map { $0.replacingOccurrences(of: "iPhoneOS.sdk/", with: "") }
+    }
+
+    static let neededParts = preparedModules.dropFirst().map { "iPhoneOS.sdk/System/Library/Frameworks/\($0).framework/Modules/\($0).swiftmodule" }
+        + ["Swift", "_Concurrency", "_StringProcessing"].map { "iPhoneOS.sdk/usr/lib/swift/\($0).swiftmodule" }
+        + ["iPhoneOS.sdk/System/Library/Frameworks/Foundation.framework/Modules/module.modulemap", "iPhoneOS.sdk/usr/lib/libSystem.tbd",
+           "iPhoneOS.sdk/usr/lib/libobjc.tbd", "iPhoneOS.sdk/usr/include/sys/types.h", "lib/libswiftCompatibility56.a"]
 
     public func layout() throws -> SDKLayout {
         for part in ["shims/module.modulemap", "clang/include/stddef.h",
@@ -66,6 +84,8 @@ public struct SDKStore {
         do {
             try XcodeArchive(archive, decompress: decompress)
                 .extractSDK(to: staging, check: check, isCancelled: isCancelled, progress: progress)
+            let missing = Self.missingParts(in: staging)
+            guard missing.isEmpty else { throw ArchiveError.incompleteSDK(missing) }
             if fm.fileExists(atPath: root.path) { try fm.removeItem(at: root) }
             try fm.moveItem(at: staging, to: root)
         } catch {
@@ -76,14 +96,17 @@ public struct SDKStore {
 
     /// Compiles the SDK's main modules once, so later builds are quick and the slow part shows its progress.
     public func prepare(with compiler: Compiler, progress: (String) -> Void = { _ in }) throws {
+        let missing = Self.missingParts(in: root)
+        guard missing.isEmpty else { throw ArchiveError.incompleteSDK(missing) }
         try? fm.removeItem(at: marker)
         try? fm.removeItem(at: moduleCache)
         try fm.createDirectory(at: moduleCache, withIntermediateDirectories: true)
         for (index, module) in Self.preparedModules.enumerated() {
             progress("Preparing \(module) (\(index + 1) of \(Self.preparedModules.count))")
             let result = try use(module, with: compiler)
-            guard result.exitCode == 0 else {
-                throw BuildError.compileFailed(Diagnostic.parse(result.log), log: result.log)
+            // Swift only warns when it can't find its own parts, which later code needs all the same.
+            guard result.exitCode == 0, !result.log.contains("unable to perform implicit import") else {
+                throw BuildError.notPrepared(module: module, log: result.log, found: "The SDK has \((try? frameworks().count) ?? 0) frameworks.")
             }
         }
         try Data(markerText.utf8).write(to: marker, options: .atomic)

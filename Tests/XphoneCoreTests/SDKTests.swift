@@ -12,7 +12,8 @@ final class SDKTests: FolderTestCase {
             return String(repeating: "0", count: width - text.count) + text
         }
         return Data((entries + [("TRAILER!!!", 0, "")]).map { item -> String in
-            let head = "070707" + octal(1, 6) + octal(2, 6) + octal(item.mode, 6) + octal(0, 6) + octal(0, 6) + octal(1, 6) + octal(0, 6)
+            let isShared = item.path.contains("/shared")  // The same file with several names.
+            let head = "070707" + octal(1, 6) + octal(isShared ? 3 : 2, 6) + octal(item.mode, 6) + octal(0, 6) + octal(0, 6) + octal(isShared ? 3 : 1, 6) + octal(0, 6)
             return head + octal(0, 11) + octal(item.path.utf8.count + 1, 6) + octal(item.body.utf8.count, 11) + item.path + "\0" + item.body
         }.joined().utf8)
     }
@@ -38,18 +39,22 @@ final class SDKTests: FolderTestCase {
         return header + packed + Data(count: 20) + content
     }
 
-    private func xcode(version: String) -> Data {
+    private func xcode(version: String, without missing: String = "-") -> Data {
         let sdk = "./Xcode.app" + CPIOReader.sdkMarker, tools = "./Xcode.app" + CPIOReader.toolchainMarker
         return xip(cpio([
             ("./Xcode.app/Contents/Developer/Applications/big.bin", 0o100644, String(repeating: "x", count: 1000)),
             (sdk + "SDKSettings.json", 0o100644, "{\"Version\":\"\(version)\"}"),
             (sdk + "usr/lib/libSystem.tbd", 0o100644, "tbd"),
             (sdk + "usr/lib/libc.tbd", 0o120755, "libSystem.tbd"),
+            (sdk + "usr/lib/shared1.tbd", 0o100644, ""), (sdk + "usr/lib/shared2.tbd", 0o100644, "same"), (sdk + "usr/lib/shared3.tbd", 0o100644, ""),
             (sdk + "usr/lib/outside", 0o120755, "../../../../../../other"),
             (tools + "swift/iphoneos/libswiftCompatibility56.a", 0o100644, "a"),
             (tools + "swift/macosx/libswiftCompatibility56.a", 0o100644, "wrong"),
             ("./Xcode.app/Contents/Info.plist", 0o100644, "after"),
-        ]))
+            // Parts of the SDK can also come after the rest of Xcode.
+        ] + SDKStore.neededParts.filter { $0.hasPrefix("iPhoneOS.sdk/") && !$0.contains("libSystem") && !$0.contains(missing) }.map {
+            (sdk + $0.dropFirst("iPhoneOS.sdk/".count), 0o100644, "part")
+        }))
     }
 
     func testImport() throws {
@@ -62,7 +67,11 @@ final class SDKTests: FolderTestCase {
         let sdk = root.appendingPathComponent("sdk/iPhoneOS.sdk")
         XCTAssertEqual(try String(contentsOf: sdk.appendingPathComponent("usr/lib/libc.tbd"), encoding: .utf8), "tbd")
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("sdk/lib/libswiftCompatibility56.a"), encoding: .utf8), "a")
+        for number in 1...3 { XCTAssertEqual(try String(contentsOf: sdk.appendingPathComponent("usr/lib/shared\(number).tbd"), encoding: .utf8), "same") }
         XCTAssertNil(try? FileManager.default.destinationOfSymbolicLink(atPath: sdk.appendingPathComponent("usr/lib/outside").path))
+
+        try xcode(version: "26.5", without: "Foundation.swiftmodule").write(to: file)
+        assertThrows(ArchiveError.incompleteSDK(["System/Library/Frameworks/Foundation.framework/Modules/Foundation.swiftmodule"])) { try store.importXcode(file) { _ in } }
 
         // A wrong or broken download leaves the SDK that is already there.
         for bad in [xcode(version: "18.0"), xcode(version: "26.5").prefix(1500), Data("hello world, this is not an archive at all".utf8)] {
@@ -102,6 +111,9 @@ final class SDKTests: FolderTestCase {
         try store.prepare(with: compiler)
         XCTAssertEqual(store.status, .ready)
         XCTAssertEqual(compiler.swiftTexts["Prepare.swift"], "import SwiftUI\n")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("sdk/iPhoneOS.sdk/usr/include"))
+        XCTAssertEqual(store.status, .incomplete)
+        XCTAssertThrowsError(try store.prepare(with: compiler))
         try store.remove()
         XCTAssertEqual(store.status, .missing)
     }

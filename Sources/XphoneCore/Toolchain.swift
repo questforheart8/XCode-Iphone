@@ -67,6 +67,8 @@ public struct SDKLayout: Sendable {
             ]
         }
         for path in moduleSearchPaths { arguments += ["-I", path.path] }
+        // Swift also looks here by itself, but a clear path costs nothing.
+        if sdk != nil { for path in frameworkSearchPaths { arguments += ["-Fsystem", path.path] } }
         // Swift's own C modules, such as SwiftShims, and clang's headers. See `noFolderSearch`.
         arguments += ["-I", swiftResources.appendingPathComponent("shims").path,
                       "-Xcc", "-isystem", "-Xcc", swiftResources.appendingPathComponent("clang/include").path]

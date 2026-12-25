@@ -7,6 +7,7 @@ usage: xphone build [--proof] <project> <work folder> <swift bin folder> <ld64.l
        xphone import <Xcode .xip> <toolchain folder>
        xphone prepare <swift bin folder> <ld64.lld> <toolchain folder>
        xphone frameworks <swift bin folder> <ld64.lld> <toolchain folder>
+       xphone chain <Xcode .xip> <swift bin folder> <ld64.lld> <toolchain folder> <work folder> <project>...
        xphone new <SwiftUI|UIKit> <name> <folder>
 
 The toolchain folder holds "swift", made by scripts/prepare-proof.sh, and "sdk", made by import and prepare.
@@ -16,12 +17,12 @@ let action = arguments.isEmpty ? "" : arguments.removeFirst()
 let isProof = arguments.first == "--proof"
 if isProof { arguments.removeFirst() }
 let counts = ["build": 5, "import": 2, "prepare": 3, "frameworks": 3, "new": 3]
-guard counts[action] == arguments.count else {
+guard counts[action] == arguments.count || (action == "chain" && arguments.count > 5) else {
     print(usage)
     exit(64)
 }
 let paths = arguments.map { URL(fileURLWithPath: $0) }
-let toolchain = paths.last!
+let toolchain = action == "chain" ? paths[3] : paths.last!
 let store = SDKStore(root: toolchain.appendingPathComponent("sdk"), swiftResources: toolchain.appendingPathComponent("swift"))
 
 /// With XPHONE_ENGINE, the app's own compiler library does the work, in this process and in the same way as on the iPhone.
@@ -52,6 +53,35 @@ do {
             if Int(part * 20) > shown { shown = Int(part * 20); print("\(shown * 5)%") }
         }
     case "prepare": try store.prepare(with: try compiler(paths[0], paths[1]), progress: { print($0) })
+    case "chain":
+        // Everything the app does, in one process, as on the iPhone. Each project is built twice.
+        let start = Date()
+        func note(_ text: String) {
+            var peak = 0
+            #if canImport(Darwin)
+            var usage = rusage()
+            getrusage(RUSAGE_SELF, &usage)
+            peak = usage.ru_maxrss >> 20
+            #endif
+            print("[\(Int(Date().timeIntervalSince(start))) s, at most \(peak) MB] \(text)")
+            fflush(stdout)
+        }
+        try store.importXcode(paths[0]) { _ in }
+        note("Imported: \(store.status), \(try store.frameworks().count) frameworks")
+        let tools = try compiler(paths[1], paths[2])
+        try store.prepare(with: tools, progress: note)
+        note("Prepared: \(store.status)")
+        var failed = 0
+        for round in 1...2 {
+            for folder in paths[5...] {
+                do {
+                    let project = try Project.read(folder)
+                    let output = try Builder(compiler: tools, layout: try store.layout()).build(project, in: paths[4].appendingPathComponent(folder.lastPathComponent), progress: { _ in })
+                    note("Round \(round): built \(output.ipa.lastPathComponent)")
+                } catch { failed += 1; note("Round \(round): \(folder.lastPathComponent) failed: \(error.localizedDescription)") }
+            }
+        }
+        exit(failed == 0 ? 0 : 1)
     case "frameworks":
         let tools = try compiler(paths[0], paths[1]), all = try store.frameworks()
         var failed = 0

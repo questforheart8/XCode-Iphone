@@ -143,11 +143,12 @@ final class CPIOReader {
     private let root: URL
     private let fm = FileManager.default
     private var buffer = Data()
-    private var sawSDK = false, sawToolchain = false
+    private var sawSDK = false
     private(set) var isFinished = false
 
-    private var current: (target: URL?, kind: Int, remaining: Int, handle: FileHandle?, link: Data)?
-    private var hardLinks: [String: URL] = [:]
+    private var current: (target: URL?, kind: Int, remaining: Int, handle: FileHandle?, link: Data, depth: Int, identity: String?)?
+    /// Files with several names. The body comes with one of them, and the others are empty. Which one is up to the archive.
+    private var hardLinks: [String: URL] = [:], waiting: [String: [URL]] = [:]
 
     /// Called with the SDK's description as soon as it is there, long before the end of the archive.
     private let check: (URL) throws -> Void
@@ -217,19 +218,14 @@ final class CPIOReader {
             return false
         }
 
-        if path.contains(Self.toolchainMarker) { sawToolchain = true }
-        // Folders are stored in order. Once the SDK and toolchain are behind us, the rest of Xcode isn't needed.
-        if sawSDK, sawToolchain, path.contains("/Contents/"), !path.contains("/Contents/Developer") {
-            isFinished = true
-            return false
-        }
+        // Everything is read to the end, because nothing says that all of the SDK's files are next to each other.
         try open(path, kind: mode & 0o170000, size: size, link: links > 1 ? identity : nil)
         return true
     }
 
     private func open(_ path: String, kind: Int, size: Int, link: String?) throws {
         guard let place = Self.destination(for: path) else {
-            current = (nil, kind, size, nil, Data())
+            current = (nil, kind, size, nil, Data(), 0, nil)
             return
         }
         guard !place.split(separator: "/").contains("..") else { throw ArchiveError.damaged("a file path is unsafe") }
@@ -245,23 +241,29 @@ final class CPIOReader {
                 try fm.copyItem(at: original, to: target)
             } else {
                 guard fm.createFile(atPath: target.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
-                if let link { hardLinks[link] = target }
+                if let link { if size > 0 { hardLinks[link] = target } else { waiting[link, default: []].append(target) } }
                 handle = size > 0 ? try FileHandle(forWritingTo: target) : nil
             }
         case 0o120000:
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         default: break
         }
-        current = (target, kind, size, handle, Data())
+        current = (target, kind, size, handle, Data(), place.split(separator: "/").count - 1, size > 0 ? link : nil)
     }
 
-    private func close(_ file: (target: URL?, kind: Int, remaining: Int, handle: FileHandle?, link: Data)) throws {
+    private func close(_ file: (target: URL?, kind: Int, remaining: Int, handle: FileHandle?, link: Data, depth: Int, identity: String?)) throws {
         try file.handle?.close()
+        if let target = file.target, let identity = file.identity, let empty = waiting.removeValue(forKey: identity) {
+            for place in empty {
+                try fm.removeItem(at: place)
+                try fm.copyItem(at: target, to: place)
+            }
+        }
         if let target = file.target, target.path == root.appendingPathComponent("iPhoneOS.sdk/SDKSettings.json").path { try check(target) }
         guard file.kind == 0o120000, let target = file.target else { return }
         let destination = String(decoding: file.link, as: UTF8.self)
         // A link must stay inside the SDK.
-        var depth = target.standardized.pathComponents.count - root.standardized.pathComponents.count - 1
+        var depth = file.depth
         for part in destination.split(separator: "/") where part != "." {
             depth += part == ".." ? -1 : 1
             guard depth > 0 else { return }

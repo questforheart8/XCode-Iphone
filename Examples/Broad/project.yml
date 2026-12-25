@@ -1,0 +1,8 @@
+name: Broad
+targets:
+  Broad:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [Broad]
+    settings: { PRODUCT_BUNDLE_IDENTIFIER: com.xphone.Broad }

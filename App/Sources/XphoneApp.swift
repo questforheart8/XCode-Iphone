@@ -234,7 +234,7 @@ private struct SDKCard: View {
     var body: some View {
         Button(action: open) {
             VStack(alignment: .leading, spacing: 12) {
-                TileRow(title: app.sdkWork?.text ?? (app.sdk == .missing ? "Add the iOS SDK" : "Finish the iOS SDK"),
+                TileRow(title: app.sdkWork?.text ?? ([.missing, .incomplete].contains(app.sdk) ? "Add the iOS SDK" : "Finish the iOS SDK"),
                         detail: app.sdkWork == nil ? "Xphone needs it once, before the first build" : "Keep Xphone open") { IconTile("shippingbox.fill", .blue, side: 44) }
                 if let work = app.sdkWork { if let part = work.part { ProgressView(value: part) } else { ProgressView().frame(maxWidth: .infinity) } }
             }

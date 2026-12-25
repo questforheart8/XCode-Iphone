@@ -12,6 +12,17 @@ private func thisThread() -> UInt {
     #endif
 }
 
+/// Whether the guard should stop this thread. While the compiler works, it also starts threads of its own, for example to
+/// compile a module of the SDK. Only the app's main thread is never the compiler's.
+private func isGuarded() -> Bool {
+    guard guardedThread != 0 else { return false }
+    #if canImport(Darwin)
+    return pthread_main_np() == 0
+    #else
+    return guardedThread == thisThread()
+    #endif
+}
+
 /// Reports what happened and then keeps the thread where it is for ever. Its memory is lost, but the app goes on.
 private func park(_ code: Int32) {
     var code = code
@@ -26,7 +37,7 @@ private func park(_ code: Int32) {
 enum CrashGuard {
     enum Outcome: Equatable { case finished(Int32), stopped(signal: Int32) }
     private static let signals = [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE]
-    private static let atExit: Void = { atexit { if guardedThread == thisThread() { park(0) } } }()
+    private static let atExit: Void = { atexit { if isGuarded() { park(0) } } }()
 
     /// Only one piece of work at a time.
     static func run(stack: Int, _ body: @escaping () -> Int32) -> Outcome {
@@ -45,7 +56,7 @@ enum CrashGuard {
             old[signal] = now
             var new = sigaction()
             let handler: @convention(c) (Int32) -> Void = { signal in
-                if guardedThread == thisThread() { park(signal) }
+                if isGuarded() { park(signal) }
                 // Something else crashed. Without a handler, the same thing happens again and closes the app as usual.
                 var plain = sigaction()
                 sigaction(signal, &plain, nil)

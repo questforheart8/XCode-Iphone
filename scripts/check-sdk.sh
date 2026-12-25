@@ -6,6 +6,7 @@
 #                                  same version refuses modules made by Swift's.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+: "${DEVELOPER_DIR:=$(xcode-select -p)}"; export DEVELOPER_DIR
 LLD=$1; OUT="$PWD/.build/check"; TAG=swift-6.3.2-RELEASE
 mkdir -p "$OUT"
 scripts/unpack-engine.sh
@@ -23,17 +24,18 @@ else
   BIN=$(dirname "$(find "$OUT/swift" -path '*/usr/bin/swift-frontend' | head -1)")
   "$BIN/swift-frontend" -version 2>&1 | grep 'Swift version 6\.3\.2 '
 fi
-mkdir -p "$OUT/tools/sdk/lib"
-[ -e "$OUT/tools/swift" ] || cp -R .toolchain/swift "$OUT/tools/swift"
-[ -e "$OUT/tools/sdk/iPhoneOS.sdk" ] || cp -R "$(cd "$(xcrun --sdk iphoneos --show-sdk-path)" && pwd -P)" "$OUT/tools/sdk/iPhoneOS.sdk"
-rm -rf "$OUT/tools/sdk/iPhoneOS.sdk/usr/share"  # The import leaves it out.
-echo "Modules named only by their maps:"; for map in "$OUT"/tools/sdk/iPhoneOS.sdk/usr/include/*/module.modulemap; do
-  echo "  $(basename "$(dirname "$map")"): $(sed -nE 's/^(framework )?module "?([A-Za-z0-9_]+).*/\2/p' "$map" | tr '\n' ' ')"
-done
-cp "$(dirname "$(xcrun -f swift-frontend)")"/../lib/swift/iphoneos/libswiftCompatibility*.a "$OUT/tools/sdk/lib/"
+# The iPhone's disk minds capitals, unlike a Mac's.
+DISK=/Volumes/XphoneCheck
+if [ ! -d "$DISK" ]; then
+  hdiutil create -quiet -size 40g -type SPARSE -fs 'Case-sensitive APFS' -volname XphoneCheck "$OUT/check"
+  hdiutil attach -quiet -nobrowse "$OUT/check.sparseimage"
+fi
+TOOLS="$DISK/Application Support/Xphone"  # The app's folder has a space in its name too.
+SDK="$(cd "$(xcrun --sdk iphoneos --show-sdk-path)" && pwd -P)"
+rm -rf "$TOOLS" && mkdir -p "$TOOLS" && cp -R .toolchain/swift "$TOOLS/swift"
 swift build --product xphone
 X=.build/debug/xphone; FAILED=0
-"$X" prepare "$BIN" "$LLD" "$OUT/tools"
+[ -f "$OUT/test.xip" ] || python3 scripts/make-test-xip.py "$(cd "$DEVELOPER_DIR/../.." && pwd -P)" "$OUT/test.xip"
 rm -rf "$OUT/new" && mkdir -p "$OUT/new"
 "$X" new SwiftUI NewSwiftUI "$OUT/new"; "$X" new UIKit NewUIKit "$OUT/new"
 # The same example as in the proof, but with Apple's UIKit instead of the hand-written one, and with Objective-C.
@@ -68,12 +70,14 @@ cat > "$APP/Old.m" <<'CODE'
 @end
 CODE
 printf '#include <string>\n#include <vector>\nint letters() { std::vector<std::string> all{"a"}; return (int)all.size(); }\n' > "$APP/Text.cpp"
-for project in "$OUT/new/NewUIKit" "$OUT/new/NewSwiftUI" Examples/Showcase "$OUT/new/Everything"; do
-  echo "== $project"; name=$(basename "$project")
-  if "$X" build "$project" "$OUT/work/$name" "$BIN" "$LLD" "$OUT/tools"; then
-    app=$(echo "$OUT/work/$name"/Payload/*.app)
-    xcrun vtool -show-build "$app/$(plutil -extract CFBundleExecutable raw "$app/Info.plist")" | grep -E 'platform|minos'
-  else FAILED=1; fi
+
+"$X" chain "$OUT/test.xip" "$BIN" "$LLD" "$TOOLS" "$DISK/work" "$OUT/new/NewSwiftUI" "$OUT/new/NewUIKit" Examples/Showcase Examples/Broad "$OUT/new/Everything" || FAILED=1
+echo "== The imported SDK beside Apple's"
+diff -rq --no-dereference "$SDK" "$TOOLS/sdk/iPhoneOS.sdk" | grep -v 'Only in .*/usr: share$' | tee "$OUT/differences" | head -40 || true
+[ ! -s "$OUT/differences" ] || FAILED=1
+for app in "$DISK"/work/*/Payload/*.app; do
+  echo "$(basename "$app"): $(xcrun vtool -show-build "$app/$(plutil -extract CFBundleExecutable raw "$app/Info.plist")" | grep -E 'platform|minos' | xargs)"
+  plutil -lint -s "$app/Info.plist" || FAILED=1
 done
-"$X" frameworks "$BIN" "$LLD" "$OUT/tools"
+[ -n "${QUICK:-}" ] || "$X" frameworks "$BIN" "$LLD" "$TOOLS"
 exit $FAILED

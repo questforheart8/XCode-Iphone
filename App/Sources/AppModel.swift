@@ -219,7 +219,7 @@ final class AppModel: ObservableObject {
                         }
                     }
                 } catch {
-                    self.show(error, title: "The SDK couldn't be prepared")
+                    self.notice = Notice(title: "The SDK couldn't be prepared", text: error.localizedDescription + "\nXphone \(Live.version), iOS \(UIDevice.current.systemVersion)")
                 }
             }
             finishSDKWork()

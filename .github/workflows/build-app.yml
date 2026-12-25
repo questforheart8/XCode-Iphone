@@ -48,11 +48,11 @@ jobs:
     env: { DEVELOPER_DIR: /Applications/Xcode_26.5.app }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - run: scripts/check-sdk.sh engine
+      - run: QUICK=1 scripts/check-sdk.sh engine
   real-sdk:
     if: inputs.examples
     runs-on: macos-26-intel
-    timeout-minutes: 60
+    timeout-minutes: 100
     env: { DEVELOPER_DIR: /Applications/Xcode_26.5.app }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

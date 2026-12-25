@@ -7,6 +7,7 @@ public enum BuildError: Error, Equatable, CustomStringConvertible, LocalizedErro
     case engineCannotLinkAgain
     case engineStopped(String)
     case toolchainIncomplete(String)
+    case notPrepared(module: String, log: String, found: String)
     case compileFailed([Diagnostic], log: String)
     case linkFailed(String, log: String)
     case invalidSettings(String)
@@ -30,6 +31,9 @@ public enum BuildError: Error, Equatable, CustomStringConvertible, LocalizedErro
             return "The compiler stopped at a serious error. Your files are safe. Close Xphone and open it again before the next build." + (end.isEmpty ? "" : "\n" + end)
         case .toolchainIncomplete(let detail):
             return "The iOS SDK isn't ready: \(detail)"
+        case .notPrepared(let module, let log, let found):
+            let errors = log.split(separator: "\n").filter { $0.contains("error:") || $0.contains("no such module") }.prefix(6)
+            return "\(module) couldn't be prepared:\n\(errors.isEmpty ? String(log.suffix(600)) : errors.joined(separator: "\n"))\n\n\(found)"
         case .compileFailed(let diagnostics, let log):
             let errors = diagnostics.filter { $0.severity == .error }
             return errors.isEmpty ? "Compiling failed:\n\(log)" : errors.map(\.description).joined(separator: "\n")

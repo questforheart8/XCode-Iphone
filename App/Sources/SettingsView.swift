@@ -40,7 +40,7 @@ struct SettingsView: View {
                         Button { UIApplication.shared.open(files) } label: { TileRow("Projects in Files", nil, "folder.fill", .blue) }
                     }
                     NavigationLink { LicensesView() } label: { TileRow("Licenses", nil, "doc.text.fill", .gray) }
-                } footer: { Text("Xphone keeps your code on this iPhone. It talks only to GitHub, and sends reports only when you press Send.") }
+                } footer: { Text("Xphone keeps your code on this iPhone. It talks only to GitHub, and sends reports only when you press Send.\n\nXphone \(Live.version)") }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -77,7 +77,10 @@ struct SettingsView: View {
                 case .needsPreparing:
                     TileRow(title: "Almost Ready", detail: "The SDK is here, and must be prepared once for the compiler.") { IconTile("shippingbox.fill", .orange, side: 44) }
                     WideButton("Prepare", isMain: true, action: app.prepareSDK).bareRow()
-                case .missing:
+                case .missing, .incomplete:
+                    if app.sdk == .incomplete {
+                        TileRow(title: "The SDK Isn't Complete", detail: "Choose the Xcode download again. Xphone then replaces it.") { IconTile("exclamationmark.triangle.fill", .orange, side: 44) }
+                    }
                     Link(destination: URL(string: "https://developer.apple.com/download/all/?q=Xcode%20\(SDKStore.neededVersion)")!) {
                         TileRow(title: "Download Xcode \(SDKStore.neededVersion)", detail: "From Apple, with your Apple account") { IconTile("1.circle.fill", .blue) }
                     }

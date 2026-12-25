@@ -5,6 +5,7 @@ public enum ArchiveError: Error, Equatable, LocalizedError {
     case unsupported(String)
     case noSDK
     case wrongSDK(found: String, needed: String)
+    case incompleteSDK([String])
     case noSpace(free: Int64, needed: Int64)
 
     public var errorDescription: String? {
@@ -14,6 +15,7 @@ public enum ArchiveError: Error, Equatable, LocalizedError {
         case .noSDK: return "This Xcode download doesn't contain an iOS SDK."
         case .wrongSDK(let found, let needed):
             return "This Xcode has the iOS \(found) SDK. Xphone needs iOS \(needed), from Xcode 26.5."
+        case .incompleteSDK(let parts): return "The SDK isn't complete. Missing: \(parts.joined(separator: ", "))."
         case .noSpace(let free, let needed):
             func text(_ size: Int64) -> String { ByteCountFormatter.string(fromByteCount: size, countStyle: .file) }
             return "The iPhone has \(text(free)) free. The iOS SDK needs about \(text(needed))."
