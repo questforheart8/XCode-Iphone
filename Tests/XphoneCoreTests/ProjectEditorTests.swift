@@ -84,6 +84,21 @@ final class ProjectEditorTests: FolderTestCase {
         XCTAssertTrue(compiler.swiftCalls[0].contains("-assert-config"))
     }
 
+    /// Settings as in Xcode's own new projects, which name the level above.
+    func testInheritedSettings() throws {
+        try write("Cat.xcodeproj/project.pbxproj", old.replacingOccurrences(of: "MARKETING_VERSION = 1.0;", with: """
+            MARKETING_VERSION = 1.0; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)"; OTHER_LDFLAGS = ("$(inherited)", "-lz", "-framework", MapKit, "-ObjC"); \
+            SWIFT_ENABLE_BARE_SLASH_REGEX = YES; SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES; SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY = NO;
+            """))
+        let project = try Project.read(folder, debug: true)
+        XCTAssertTrue(project.swiftFlags.contains("DEBUG"))
+        XCTAssertTrue(project.swiftFlags.contains("BareSlashRegexLiterals") && project.swiftFlags.contains("MemberImportVisibility"))
+        XCTAssertFalse(project.swiftFlags.contains("ExistentialAny"))
+        XCTAssertEqual(project.frameworks.suffix(2), ["-lz", "MapKit"])
+        let compiler = FakeCompiler()
+        _ = try Builder(compiler: compiler, layout: layout).build(project, in: root.appendingPathComponent("work"))
+    }
+
     func testSettings() throws {
         var editor = try XCTUnwrap(ProjectEditor(folder))
         try editor.set(["MARKETING_VERSION": "2.5", "INFOPLIST_KEY_CFBundleDisplayName": "My \"Cat\"", "PRODUCT_BUNDLE_IDENTIFIER": "com.me.cat"])

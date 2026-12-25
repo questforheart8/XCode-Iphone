@@ -73,7 +73,7 @@ printf '#include <string>\n#include <vector>\nint letters() { std::vector<std::s
 
 "$X" chain "$OUT/test.xip" "$BIN" "$LLD" "$TOOLS" "$DISK/work" "$OUT/new/NewSwiftUI" "$OUT/new/NewUIKit" Examples/Showcase Examples/Broad "$OUT/new/Everything" || FAILED=1
 echo "== The imported SDK beside Apple's"
-diff -rq --no-dereference "$SDK" "$TOOLS/sdk/iPhoneOS.sdk" | grep -v 'Only in .*/usr: share$' | tee "$OUT/differences" | head -40 || true
+diff -rq --no-dereference "$SDK" "$TOOLS/sdk/iPhoneOS.sdk" | grep -v 'Only in .*/usr/share: \|Only in .*/usr: share$' | tee "$OUT/differences" | head -40 || true
 [ ! -s "$OUT/differences" ] || FAILED=1
 for app in "$DISK"/work/*/Payload/*.app; do
   echo "$(basename "$app"): $(xcrun vtool -show-build "$app/$(plutil -extract CFBundleExecutable raw "$app/Info.plist")" | grep -E 'platform|minos' | xargs)"

@@ -31,6 +31,7 @@ public struct Project: Equatable, Sendable {
     public var nativeFiles: [URL] = []
     public var headerFolders: [URL] = []
     public var bridgingHeader: URL?
+    /// Apple's frameworks by name, and its other libraries as "-lz".
     public var frameworks: [String] = []
     public var swiftFlags: [String] = []
     public var clangFlags: [String] = []
@@ -305,7 +306,7 @@ public struct Project: Equatable, Sendable {
         if !entitlements.isEmpty {
             warnings.append("Capabilities must be added by your installer when it signs the app: \(entitlements.joined(separator: ", ")).")
         }
-        frameworks = xcode.frameworks
+        frameworks = xcode.frameworks + Self.linked(xcode.setting("OTHER_LDFLAGS"))
         if let path = xcode.setting("INFOPLIST_FILE") {
             if let file = xcode.file(at: path) {
                 if FileManager.default.fileExists(atPath: file.path) { infoPlist = file }
@@ -333,6 +334,10 @@ public struct Project: Equatable, Sendable {
                 swiftFlags += ["-enable-upcoming-feature", feature]
             }
         }
+        for key in xcode.settings.keys.sorted() where xcode.setting(key) == "YES" {
+            guard let feature = Self.swiftFeature(key), !swiftFlags.contains(feature) else { continue }
+            swiftFlags += ["-enable-upcoming-feature", feature]
+        }
         for definition in (xcode.settings["GCC_PREPROCESSOR_DEFINITIONS"] ?? "").split(separator: " ")
         where !definition.contains("$(") { clangFlags += ["-D", String(definition)] }
 
@@ -351,6 +356,26 @@ public struct Project: Equatable, Sendable {
         buildNumber = text("CFBundleVersion") ?? buildNumber
         displayName = infoValues["CFBundleDisplayName"] ?? text("CFBundleDisplayName") ?? displayName
         if xcode.setting("PRODUCT_BUNDLE_IDENTIFIER") == nil { bundleIdentifier = text("CFBundleIdentifier") ?? bundleIdentifier }
+    }
+
+    /// The Swift feature that a build setting such as SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY turns on.
+    static func swiftFeature(_ setting: String) -> String? {
+        if setting == "SWIFT_ENABLE_BARE_SLASH_REGEX" { return "BareSlashRegexLiterals" }
+        let prefix = "SWIFT_UPCOMING_FEATURE_"
+        guard setting.hasPrefix(prefix) else { return nil }
+        let name = String(setting.dropFirst(prefix.count))
+        let special = ["DISABLE_OUTWARD_ACTOR_ISOLATION": "DisableOutwardActorInference", "IMPLICIT_OPEN_EXISTENTIALS": "ImplicitOpenExistentials",
+                       "IMPORT_OBJC_FORWARD_DECLS": "ImportObjcForwardDeclarations"]
+        return special[name] ?? name.split(separator: "_").map { $0.capitalized }.joined()
+    }
+
+    /// Apple's libraries and frameworks that linker flags name. The rest isn't needed: `-ObjC` is always on.
+    static func linked(_ flags: String?) -> [String] {
+        let words = (flags ?? "").split(separator: " ").map { $0.trimmingCharacters(in: ["\""]) }
+        return zip(words, words.dropFirst() + [""]).compactMap { word, next in
+            if ["-framework", "-weak_framework"].contains(word), !next.isEmpty { return next }
+            return word.hasPrefix("-l") && word.count > 2 ? word : nil
+        }
     }
 
     /// The project's own minimum iOS, moved into the range that Xphone can build for.

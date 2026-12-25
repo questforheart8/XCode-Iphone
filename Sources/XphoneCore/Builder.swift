@@ -352,7 +352,7 @@ public struct Builder {
         for path in layout.frameworkSearchPaths { arguments += ["-F", path.path] }
         arguments += objects.map(\.path)
         if needsCxx { arguments.append("-lc++") }
-        for framework in frameworks { arguments += ["-framework", framework] }
+        for framework in frameworks { arguments += framework.hasPrefix("-l") ? [framework] : ["-framework", framework] }
         if project.kind == .appExtension { arguments += ["-framework", "Foundation"] }
         // Other libraries and frameworks come from link hints that the compiler puts in the object files.
         return arguments + ["-lSystem", "-lobjc", "-o", executable.path]

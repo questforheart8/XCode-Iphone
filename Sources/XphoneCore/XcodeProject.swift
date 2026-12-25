@@ -100,11 +100,12 @@ struct XcodeProject {
             let configuration = Self.configuration(owner, objects, debug: debug)
             if let id = configuration["baseConfigurationReference"] as? String,
                let file = Self.url(of: id, objects, parents, root) {
-                all.merge(Self.settingsFile(file, inside: scope, &warnings)) { $1 }
+                all.merge(Self.settingsFile(file, inside: scope, &warnings), uniquingKeysWith: Self.inherit)
             }
-            all.merge(Self.settings(owner, objects, debug: debug)) { $1 }
+            all.merge(Self.settings(owner, objects, debug: debug), uniquingKeysWith: Self.inherit)
         }
-        settings = all
+        // What is left has nothing to inherit from.
+        settings = all.mapValues { Self.inherit("", $0) }
         for id in target["dependencies"] as? [String] ?? [] {
             guard let other = objects[id]?["target"] as? String, let object = objects[other] else { continue }
             switch Self.product(object) {
@@ -173,6 +174,8 @@ struct XcodeProject {
                 let name = ((objects[id]?["path"] as? String ?? "") as NSString).lastPathComponent
                 if name.hasSuffix(".framework"), objects[id]?["sourceTree"] as? String == "SDKROOT" {
                     frameworks.append(String(name.dropLast(10)))
+                } else if name.hasPrefix("lib"), name.hasSuffix(".tbd") {
+                    frameworks.append("-l" + name.dropFirst(3).dropLast(4))
                 } else if objects[id]?["sourceTree"] as? String == "BUILT_PRODUCTS_DIR" {
                     continue  // Made by another target of the project.
                 } else if !name.isEmpty {
@@ -269,6 +272,12 @@ struct XcodeProject {
         if name == "PRODUCT_NAME", settings[name] == nil { return targetName }
         guard depth < 8, let value = settings[name] else { return nil }
         return expand(value, depth: depth)
+    }
+
+    /// Fills in `$(inherited)` with the value from the level above.
+    private static func inherit(_ old: String, _ new: String) -> String {
+        new.replacingOccurrences(of: "$(inherited)", with: old).replacingOccurrences(of: "${inherited}", with: old)
+            .trimmingCharacters(in: .whitespaces)
     }
 
     func expand(_ value: String, depth: Int = 0) -> String? {
