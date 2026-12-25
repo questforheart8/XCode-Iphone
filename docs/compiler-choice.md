@@ -13,6 +13,10 @@ The library comes from [xtool-iOS-port](https://github.com/cicada4ever/xtool-iOS
 
 It has not been run on an iPhone yet by this project.
 
+## Building it from source
+
+`scripts/build-engine.sh` makes the same library from Swift's own source code with the recipe of xtool-iOS-port, everything pinned to exact commits. The action "Build the compiler from source" runs it on GitHub's Mac, only when started by hand. So far only getting and patching the sources has been tried. Compiling them has not.
+
 ## Others that were looked at
 
 | Project | Swift | License | Why not |
