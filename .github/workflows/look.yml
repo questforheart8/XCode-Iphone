@@ -8,4 +8,5 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - run: python3 -I scripts/look-at-xcode.py /Applications/Xcode_26.5.app
+      - run: mkdir -p /tmp/t/a /tmp/t/b; echo hello > /tmp/t/b/x; ln /tmp/t/b/x /tmp/t/a/x; ln /tmp/t/b/x /tmp/t/a/y; ditto -c /tmp/t /tmp/t.cpio; xxd /tmp/t.cpio | head -60; file /tmp/t.cpio
+      - run: ditto -c --keepParent /Applications/Xcode_26.5.app - | python3 -I scripts/look-at-xcode.py

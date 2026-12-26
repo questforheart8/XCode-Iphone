@@ -1,32 +1,44 @@
 #!/usr/bin/env python3
-"""Counts Xcode's files, and shows which of the iOS SDK's files have several names or twins elsewhere in Xcode."""
-import collections, hashlib, os, stat, sys
+"""Shows how a CPIO archive ("odc") from standard input stores files with several names.
 
-APP = os.path.realpath(sys.argv[1])
-SDK = APP + "/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/"
-names, total, kinds = collections.defaultdict(list), 0, collections.Counter()
-sizes = collections.defaultdict(list)
-for folder, folders, files in os.walk(APP):
-    for name in folders + files:
-        path = os.path.join(folder, name)
-        info = os.lstat(path)
-        total += 1
-        kinds[stat.S_IFMT(info.st_mode)] += 1
-        if stat.S_ISREG(info.st_mode):
-            sizes[info.st_size].append(path)
-            if info.st_nlink > 1:
-                names[info.st_ino].append((path[len(APP):], info.st_nlink, info.st_size))
-print("entries:", total, {oct(kind): count for kind, count in kinds.items()})
-inside = SDK[len(APP):]
-groups = list(names.values())
-mixed = [group for group in groups if 0 < sum(path.startswith(inside) for path, _, _ in group) < len(group)]
-print("groups of names:", len(groups), "files in them:", sum(map(len, groups)))
-print("groups with names in the iOS SDK:", sum(any(p.startswith(inside) for p, _, _ in g) for g in groups), "and also outside:", len(mixed))
-for group in mixed[:6]:
-    print([path for path, _, _ in group][:6])
-print("empty files in the SDK:", sum(path.startswith(SDK) for path in sizes[0]), [path[len(SDK):] for path in sizes[0] if path.startswith(SDK)][:20])
-for name in ["module.modulemap", "sys/types.h", "stdio.h"]:
-    path = SDK + "usr/include/" + name
-    data, info = open(path, "rb").read(), os.lstat(path)
-    twins = [other[len(APP):] for other in sizes[len(data)] if other != path and open(other, "rb").read() == data]
-    print(name, "link" if os.path.islink(path) else "file", "names:", info.st_nlink, "size:", len(data), "first line:", data.split(b"\n")[0][:80], "the same content:", twins[:12])
+Usage: ditto -c --keepParent <Xcode.app> - | look-at-xcode.py
+"""
+import collections, stat, sys
+
+MARK = b"/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/"
+source, count, shown = sys.stdin.buffer, 0, 0
+groups, everything = collections.defaultdict(list), collections.Counter()
+while True:
+    head = source.read(76)
+    if head[:6] != b"070707":
+        sys.exit(f"Not a header after {count} entries: {head!r}")
+    dev, ino, mode, links = (int(head[at:at + 6], 8) for at in (6, 12, 18, 36))
+    name = source.read(int(head[59:65], 8))[:-1]
+    size = int(head[65:76], 8)
+    start, left = source.read(min(size, 100)), size - min(size, 100)
+    while left:
+        left -= len(source.read(min(left, 1 << 20)))
+    if name == b"TRAILER!!!":
+        break
+    count += 1
+    if count < 6:
+        print(head, name)
+    everything[dev, ino] += 1
+    if stat.S_ISREG(mode):
+        groups[dev, ino].append((name, links, size, start))
+    if name.endswith(b"iPhoneOS.sdk/usr/include/module.modulemap") or name.endswith(b"iPhoneOS.sdk/usr/include/sys/types.h"):
+        print("LOOK", head, name, start)
+print("entries:", count, "different numbers:", len(everything), "numbers used by several entries:", sum(n > 1 for n in everything.values()))
+several = [group for group in groups.values() if len(group) > 1]
+print("regular files with a shared number:", len(several), "groups,", sum(map(len, several)), "names")
+print("body with the first only:", sum(g[0][2] > 0 and not any(x[2] for x in g[1:]) for g in several),
+      "with the last only:", sum(g[-1][2] > 0 and not any(x[2] for x in g[:-1]) for g in several),
+      "with all, the same size:", sum(len({x[2] for x in g}) == 1 and g[0][2] > 0 for g in several),
+      "with all, the same start:", sum(len({x[3] for x in g}) == 1 and g[0][2] > 0 for g in several))
+print("link count other than the names seen:", sum(any(x[1] != len(g) for x in g) for g in groups.values()))
+inside = [g for g in several if any(MARK in x[0] for x in g)]
+print("groups with the iOS SDK:", len(inside), "where the first name is outside it:", sum(MARK not in g[0][0] for g in inside))
+for group in inside[:3] + [g for g in several if len({x[2] for x in g}) > 1][:3]:
+    print("GROUP")
+    for name, links, size, start in group:
+        print("  ", links, size, name[-110:], start[:60])
