@@ -15,6 +15,26 @@ if sys.argv[1:2] == ["--unpack"]:
             data = file.read(packed)
             sys.stdout.buffer.write(lzma.decompress(data) if data[:4] == b"\xfd7zX" else data)
     sys.exit()
+if sys.argv[1:2] == ["--odd"]:
+    # Which files, read as a module map, would give one single error on their first letter?
+    import os, re, subprocess
+    tried = 0
+    for folder, _, files in os.walk(sys.argv[2]):
+        for name in files:
+            path = os.path.join(folder, name)
+            if os.path.islink(path) or not os.path.getsize(path):
+                continue
+            data = open(path, "rb").read(200_000)
+            bare = re.sub(rb"/\*.*?\*/|//[^\n]*", b" ", data, flags=re.S).strip()
+            if data[:1].isspace() or data[:2] in (b"//", b"/*") or len(bare.split()) > 3 and not name.endswith("modulemap"):
+                continue
+            tried += 1
+            run = subprocess.run(["xcrun", "clang", "-fmodules", "-fmodule-map-file=" + path, "-fsyntax-only", "-x", "c", "/dev/null"], capture_output=True, text=True)
+            errors = [line for line in run.stderr.splitlines() if " error: " in line]
+            if errors and ":1:1: error: expected module declaration" in errors[0]:
+                print(len(errors), os.lstat(path).st_nlink, os.path.getsize(path), path[len(sys.argv[2]):], data[:50])
+    print("tried", tried)
+    sys.exit()
 
 MARK = b"/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/"
 source, count, shown = sys.stdin.buffer, 0, 0
