@@ -1,24 +1,11 @@
-# Facts about Xcode's own files, for the importer. Started by hand.
+# Which Apple silicon Macs are free, and what they have. Started by hand.
 name: Look at Xcode
 on: { workflow_dispatch: {} }
 permissions: { contents: read }
 jobs:
   look:
-    runs-on: macos-26-intel
-    timeout-minutes: 30
+    strategy: { fail-fast: false, matrix: { mac: [macos-14, macos-15, macos-latest, macos-26] } }
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      # Apple's own .xip tool, with a certificate that is made here and thrown away.
-      - run: |
-          set -x
-          mkdir -p /tmp/t/a /tmp/t/b /tmp/w; echo hello > /tmp/t/b/x; ln /tmp/t/b/x /tmp/t/a/x; ln /tmp/t/b/x /tmp/t/a/y; echo other > /tmp/t/b/z; cd /tmp/w
-          printf '[req]\ndistinguished_name=d\nx509_extensions=e\nprompt=no\n[d]\nCN=Xphone Test\n[e]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,1.2.840.113635.100.4.13\n1.2.840.113635.100.6.1.14=critical,DER:0500\n' > c.cnf
-          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config c.cnf -keyout k.pem -out c.pem
-          /usr/bin/openssl pkcs12 -export -inkey k.pem -in c.pem -out c.p12 -passout pass:x
-          security create-keychain -p x t.keychain; security unlock-keychain -p x t.keychain
-          security import c.p12 -k t.keychain -P x -A; security set-key-partition-list -S apple-tool:,apple: -s -k x t.keychain > /dev/null
-          security list-keychains -d user -s t.keychain login.keychain; sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain c.pem; security find-identity -v
-          xip --sign "Xphone Test" --keychain t.keychain --timestamp=none /tmp/t t.xip || xip --sign "Xphone Test" /tmp/t t.xip || true
-          pkgbuild --root /tmp/t --identifier a.b --version 1 --install-location /tmp/z t.pkg
-          pkgbuild --root /tmp/t --identifier a.b --version 1 --install-location /tmp/z --large-payload --min-os-version 12.0 --compression latest l.pkg
-          for f in t.xip t.pkg l.pkg; do [ -f $f ] || continue; echo "FILE $f"; mkdir -p x-$f; (cd x-$f; xar -xf ../$f; ls -l; for p in Content Payload LargeSegmentedPayload; do [ ! -f $p ] || { file $p; xxd $p | head -4; case "$(head -c 4 $p)" in pbzx) python3 -I "$GITHUB_WORKSPACE/scripts/look-at-xcode.py" --unpack $p | strings -n 4 | head -40;; *) gunzip -c < $p | strings -n 4 | head -40;; esac; }; done); done
+      - run: uname -m; sw_vers; ls -d /Applications/Xcode*; sysctl hw.memsize; df -h /
