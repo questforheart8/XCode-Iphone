@@ -12,8 +12,8 @@ final class SDKTests: FolderTestCase {
             return String(repeating: "0", count: width - text.count) + text
         }
         return Data((entries + [("TRAILER!!!", 0, "")]).map { item -> String in
-            let isShared = item.path.contains("/shared")  // The same file with several names.
-            let head = "070707" + octal(1, 6) + octal(isShared ? 3 : 2, 6) + octal(item.mode, 6) + octal(0, 6) + octal(0, 6) + octal(isShared ? 3 : 1, 6) + octal(0, 6)
+            // Every number is the same, as it can happen in a large archive.
+            let head = "070707" + octal(1, 6) + octal(2, 6) + octal(item.mode, 6) + octal(0, 6) + octal(0, 6) + octal(0, 6) + octal(0, 6)
             return head + octal(0, 11) + octal(item.path.utf8.count + 1, 6) + octal(item.body.utf8.count, 11) + item.path + "\0" + item.body
         }.joined().utf8)
     }
@@ -46,7 +46,6 @@ final class SDKTests: FolderTestCase {
             (sdk + "SDKSettings.json", 0o100644, "{\"Version\":\"\(version)\"}"),
             (sdk + "usr/lib/libSystem.tbd", 0o100644, "tbd"),
             (sdk + "usr/lib/libc.tbd", 0o120755, "libSystem.tbd"),
-            (sdk + "usr/lib/shared1.tbd", 0o100644, ""), (sdk + "usr/lib/shared2.tbd", 0o100644, "same"), (sdk + "usr/lib/shared3.tbd", 0o100644, ""),
             (sdk + "usr/lib/outside", 0o120755, "../../../../../../other"),
             (tools + "swift/iphoneos/libswiftCompatibility56.a", 0o100644, "a"),
             (tools + "swift/macosx/libswiftCompatibility56.a", 0o100644, "wrong"),
@@ -67,7 +66,6 @@ final class SDKTests: FolderTestCase {
         let sdk = root.appendingPathComponent("sdk/iPhoneOS.sdk")
         XCTAssertEqual(try String(contentsOf: sdk.appendingPathComponent("usr/lib/libc.tbd"), encoding: .utf8), "tbd")
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("sdk/lib/libswiftCompatibility56.a"), encoding: .utf8), "a")
-        for number in 1...3 { XCTAssertEqual(try String(contentsOf: sdk.appendingPathComponent("usr/lib/shared\(number).tbd"), encoding: .utf8), "same") }
         XCTAssertNil(try? FileManager.default.destinationOfSymbolicLink(atPath: sdk.appendingPathComponent("usr/lib/outside").path))
 
         try xcode(version: "26.5", without: "Foundation.swiftmodule").write(to: file)
@@ -79,6 +77,45 @@ final class SDKTests: FolderTestCase {
             XCTAssertThrowsError(try store.importXcode(file) { _ in })
             XCTAssertEqual(store.status, .needsPreparing)
         }
+    }
+
+    /// Apple's archive holds the content of a file with several names once. The others hold filler of the same size.
+    func testSharedFiles() throws {
+        let sdk = "./Xcode.app" + CPIOReader.sdkMarker, other = sdk.replacingOccurrences(of: "iPhoneOS", with: "AppleTVOS")
+        func filler(_ size: Int) -> String { "NULLcanary".padding(toLength: size, withPad: "\0", startingAt: 0) }
+        let map = String(repeating: "module A {}\n", count: 30), decoy = String(repeating: "x", count: map.count)
+        let needed = SDKStore.neededParts.map { part in
+            (part.hasPrefix("lib/") ? "./Xcode.app" + CPIOReader.toolchainMarker + "swift/iphoneos/" + part.dropFirst(4) : sdk + part.dropFirst(13), 0o100644, "part of it")
+        }.filter { !$0.0.hasSuffix("usr/include/module.modulemap") }
+        func archive(_ first: [(String, Int, String)]) -> Data {
+            xip(cpio(first + needed + [
+                (sdk + "usr/include/module.modulemap", 0o100644, filler(map.count)), (sdk + "usr/include/again/module.modulemap", 0o100644, filler(map.count)),
+                (sdk + "usr/lib/small.tbd", 0o100644, "NULLcan"), (sdk + "usr/include/late.h", 0o100644, filler(40)),
+                (sdk + "SDKSettings.json", 0o100644, filler(18)), (other + "usr/include/late.h", 0o100644, String(repeating: "l", count: 40)),
+            ]))
+        }
+        let settings = (other + "SDKSettings.json", 0o100644, "{\"Version\":\"26.5\"}")
+        let file = root.appendingPathComponent("Xcode.xip"), store = SDKStore(root: root.appendingPathComponent("sdk"), swiftResources: root)
+        try archive([(other + "a/decoy.h", 0o100644, decoy), (other + "usr/include/module.modulemap", 0o100644, map), (other + "b/decoy.h", 0o100644, decoy),
+                     (other + "usr/lib/small.tbd", 0o100644, "content"), settings]).write(to: file)
+        try store.importXcode(file) { _ in }
+        func text(_ path: String) -> String? { try? String(contentsOf: root.appendingPathComponent("sdk/iPhoneOS.sdk/" + path), encoding: .utf8) }
+        XCTAssertEqual([text("usr/include/module.modulemap"), text("usr/include/again/module.modulemap"), text("usr/lib/small.tbd"), text("usr/include/late.h")],
+                       [map, map, "content", String(repeating: "l", count: 40)])
+        XCTAssertEqual(store.status, .needsPreparing)
+
+        // Without the content, nothing is imported.
+        try archive([(other + "a/decoy.h", 0o100644, decoy), (other + "b/other.h", 0o100644, decoy), (other + "usr/lib/small.tbd", 0o100644, "content"), settings]).write(to: file)
+        assertThrows(ArchiveError.incompleteSDK(["iPhoneOS.sdk/usr/include/module.modulemap", "iPhoneOS.sdk/usr/include/again/module.modulemap"])) { try store.importXcode(file) { _ in } }
+
+        // An SDK that an earlier version of Xphone imported.
+        let place = root.appendingPathComponent("sdk/iPhoneOS.sdk/usr/include")
+        try Data(filler(300).utf8).write(to: place.appendingPathComponent("late.h"))
+        assertThrows(ArchiveError.incompleteSDK(["usr/include/late.h"])) { try store.prepare(with: FakeCompiler()) }
+        try Data(filler(300).utf8).write(to: place.appendingPathComponent("module.modulemap"))
+        XCTAssertEqual(store.status, .incomplete)
+        let log = "\(place.path)/module.modulemap:1:1: error: expected module declaration\n<unknown>:0: error: no"
+        XCTAssertTrue(SDKStore.starts(of: log).hasPrefix("\nmodule.modulemap: 300 bytes, starts with \"NULLcanary"))
     }
 
     func testStopsEarly() throws {

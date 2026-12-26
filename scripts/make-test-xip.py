@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Makes a file like Apple's Xcode .xip from an Xcode that is already there, to test Xphone's importer.
 
-It holds only what the importer looks for, and some other files. They are in random order, because Apple promises none.
+It holds the SDKs of all platforms, because they share thousands of files. As in Apple's file, only the first name of a
+shared file has its content. The others have filler of the same size: "NULLcanary" and then zeros.
+Numbers repeat here more often than in Apple's file, to test that too.
 The file has Apple's SDK in it, so it must never leave the Mac that it was made on.
 Usage: make-test-xip.py <Xcode.app> <new .xip>
 """
-import lzma, multiprocessing, os, random, stat, struct, sys, zlib
+import glob, lzma, multiprocessing, os, stat, struct, sys, zlib
 
-CHUNK = 16 << 20
+CHUNK, NUMBERS = 16 << 20, 20_000
 APP, OUT = sys.argv[1].rstrip("/"), sys.argv[2]
 WANTED = ["Contents/Info.plist", "Contents/version.plist", "Contents/Resources",
-          "Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs",
+          *[path[len(APP) + 1:] for path in sorted(glob.glob(APP + "/Contents/Developer/Platforms/*.platform/Developer/SDKs"))],
           "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos"]
 
 
@@ -25,12 +27,11 @@ def entries():
             found.append(folder)
             found += [os.path.join(folder, name) for name in files]
             found += [os.path.join(folder, name) for name in folders if os.path.islink(os.path.join(folder, name))]
-    random.Random(7).shuffle(found)
     return found
 
 
 def cpio():
-    seen, number = {}, 0
+    seen, number, inside, filled = {}, 0, 0, 0
     for path in entries():
         info = os.lstat(path)
         if stat.S_ISLNK(info.st_mode):
@@ -41,12 +42,16 @@ def cpio():
             body = b""
         number += 1
         inode = seen.setdefault((info.st_dev, info.st_ino), number)
+        if inode != number and body:
+            body = b"NULLcanary"[:len(body)].ljust(len(body), b"\0")
+            filled += 1
+            inside += "/iPhoneOS.sdk/" in path
         name = ("./Xcode.app" + path[len(APP):]).encode() + b"\0"
         head = "070707%06o%06o%06o%06o%06o%06o%06o%011o%06o%011o" % (
-            inode >> 18, inode & 0o777777, info.st_mode, 0, 0, info.st_nlink if stat.S_ISREG(info.st_mode) else 1, 0, 0, len(name), len(body))
+            0, inode % NUMBERS, info.st_mode, 0, 0, 0, 0, 0, len(name), len(body))
         yield head.encode() + name + body
     yield ("070707" + "0" * 35 + "1" + "0" * 17 + "%06o" % 11 + "0" * 11).encode() + b"TRAILER!!!\0"
-    print(f"{number} files, {number - len(seen)} of them hard links")
+    print(f"{number} files, {filled} of them with filler, {inside} of those in the iOS SDK")
 
 
 def chunks():
@@ -65,7 +70,7 @@ def pack(data):
 
 
 if __name__ == "__main__":
-    if not os.path.isdir(os.path.join(APP, WANTED[3])):
+    if not os.path.isdir(os.path.join(APP, "Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs")):
         sys.exit(f"{APP} isn't an Xcode with the iOS SDK.")
     body = OUT + ".body"
     with open(body, "wb") as file, multiprocessing.get_context("fork").Pool() as pool:

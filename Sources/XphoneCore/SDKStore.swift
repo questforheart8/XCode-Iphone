@@ -41,15 +41,37 @@ public struct SDKStore {
             var isFolder: ObjCBool = false
             guard fm.fileExists(atPath: place.path, isDirectory: &isFolder) else { return false }
             if isFolder.boolValue { return (try? fm.contentsOfDirectory(atPath: place.path))?.isEmpty == false }
-            return ((try? fm.attributesOfItem(atPath: place.resolvingSymlinksInPath().path))?[.size] as? NSNumber)?.intValue ?? 0 > 0
+            return !isBroken(place)
         }
         return neededParts.filter { !isFilled(root.appendingPathComponent($0)) }.map { $0.replacingOccurrences(of: "iPhoneOS.sdk/", with: "") }
+    }
+
+    /// Whether a file is empty or has only the filler from Xcode's archive. Apple's SDK has no such files.
+    private static func isBroken(_ file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return true }
+        defer { try? handle.close() }
+        let head = (try? handle.read(upToCount: 32)) ?? Data()
+        return CPIOReader.isFiller(head, size: max(head.count, 1)) || head.isEmpty
+    }
+
+    /// Everything in the SDK that is missing or can't be right. Reads the start of each file, so it takes a moment.
+    private static func problems(in root: URL) throws -> [String] {
+        let missing = missingParts(in: root)
+        guard missing.isEmpty else { return missing }
+        let sdk = root.appendingPathComponent("iPhoneOS.sdk")
+        guard let names = FileManager.default.enumerator(atPath: sdk.path) else { return ["iPhoneOS.sdk"] }
+        var broken: [String] = []
+        while let name = names.nextObject() as? String {
+            if names.fileAttributes?[.type] as? FileAttributeType == .typeRegular, isBroken(sdk.appendingPathComponent(name)) { broken.append(name) }
+        }
+        return broken.sorted()
     }
 
     static let neededParts = preparedModules.dropFirst().map { "iPhoneOS.sdk/System/Library/Frameworks/\($0).framework/Modules/\($0).swiftmodule" }
         + ["Swift", "_Concurrency", "_StringProcessing"].map { "iPhoneOS.sdk/usr/lib/swift/\($0).swiftmodule" }
         + ["iPhoneOS.sdk/System/Library/Frameworks/Foundation.framework/Modules/module.modulemap", "iPhoneOS.sdk/usr/lib/libSystem.tbd",
-           "iPhoneOS.sdk/usr/lib/libobjc.tbd", "iPhoneOS.sdk/usr/include/sys/types.h", "lib/libswiftCompatibility56.a"]
+           "iPhoneOS.sdk/usr/lib/libobjc.tbd", "iPhoneOS.sdk/usr/include/sys/types.h",
+           "iPhoneOS.sdk/usr/include/module.modulemap", "lib/libswiftCompatibility56.a"]
 
     public func layout() throws -> SDKLayout {
         for part in ["shims/module.modulemap", "clang/include/stddef.h",
@@ -84,7 +106,7 @@ public struct SDKStore {
         do {
             try XcodeArchive(archive, decompress: decompress)
                 .extractSDK(to: staging, check: check, isCancelled: isCancelled, progress: progress)
-            let missing = Self.missingParts(in: staging)
+            let missing = try Self.problems(in: staging)
             guard missing.isEmpty else { throw ArchiveError.incompleteSDK(missing) }
             if fm.fileExists(atPath: root.path) { try fm.removeItem(at: root) }
             try fm.moveItem(at: staging, to: root)
@@ -96,7 +118,7 @@ public struct SDKStore {
 
     /// Compiles the SDK's main modules once, so later builds are quick and the slow part shows its progress.
     public func prepare(with compiler: Compiler, progress: (String) -> Void = { _ in }) throws {
-        let missing = Self.missingParts(in: root)
+        let missing = try Self.problems(in: root)
         guard missing.isEmpty else { throw ArchiveError.incompleteSDK(missing) }
         try? fm.removeItem(at: marker)
         try? fm.removeItem(at: moduleCache)
@@ -106,10 +128,25 @@ public struct SDKStore {
             let result = try use(module, with: compiler)
             // Swift only warns when it can't find its own parts, which later code needs all the same.
             guard result.exitCode == 0, !result.log.contains("unable to perform implicit import") else {
-                throw BuildError.notPrepared(module: module, log: result.log, found: "The SDK has \((try? frameworks().count) ?? 0) frameworks.")
+                throw BuildError.notPrepared(module: module, log: result.log, found: "The SDK has \((try? frameworks().count) ?? 0) frameworks." + Self.starts(of: result.log))
             }
         }
         try Data(markerText.utf8).write(to: marker, options: .atomic)
+    }
+
+    /// The size and first line of the files that errors name, to see at once whether a file is wrong.
+    static func starts(of log: String) -> String {
+        var seen: [String] = []
+        for line in log.split(separator: "\n") {
+            guard line.hasPrefix("/"), let end = line.range(of: #":\d+:\d+: error:"#, options: .regularExpression) else { continue }
+            let path = String(line[..<end.lowerBound])
+            if !seen.contains(path) { seen.append(path) }
+        }
+        return seen.prefix(3).map { path in
+            let data = (try? Data(contentsOf: URL(fileURLWithPath: path))) ?? Data()
+            let start = String(decoding: data.prefix(60), as: UTF8.self).split(whereSeparator: \.isNewline).first ?? ""
+            return "\n\((path as NSString).lastPathComponent): \(data.count) bytes, starts with \"\(start)\""
+        }.joined()
     }
 
     /// Every framework in the SDK that code can import. For checks on a computer.
