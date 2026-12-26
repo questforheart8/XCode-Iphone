@@ -2,8 +2,19 @@
 """Shows how a CPIO archive ("odc") from standard input stores files with several names.
 
 Usage: ditto -c --keepParent <Xcode.app> - | look-at-xcode.py
+       look-at-xcode.py --unpack <Content of an .xip>
 """
-import collections, stat, sys
+import collections, lzma, stat, struct, sys
+
+if sys.argv[1:2] == ["--unpack"]:
+    # Takes the archive out of "pbzx".
+    with open(sys.argv[2], "rb") as file:
+        size = chunk = struct.unpack(">Q", file.read(12)[4:])[0]
+        while size == chunk:
+            size, packed = struct.unpack(">QQ", file.read(16))
+            data = file.read(packed)
+            sys.stdout.buffer.write(lzma.decompress(data) if data[:4] == b"\xfd7zX" else data)
+    sys.exit()
 
 MARK = b"/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/"
 source, count, shown = sys.stdin.buffer, 0, 0
